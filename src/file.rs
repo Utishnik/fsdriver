@@ -8,7 +8,15 @@
 //! Если операций с файлом несколько, удобнее [`FileSession`]: открывает файл
 //! один раз и умеет читать/писать по смещению ([`FileSession::read_at`],
 //! [`FileSession::write_at`]).
+//!
+//! У буферных операций есть варианты `_in` с кастомным аллокатором Rust
+//! 1.100 ([`std::alloc::Allocator`]): [`FileSession::read_at_in`],
+//! [`FileSession::read_all_in`], [`FileSession::write_at_in`], а также
+//! [`IoDriver::read_file_in`], [`IoDriver::write_file_in`],
+//! [`IoDriver::append_file_in`] и `spawn_*_in`. Обычные методы — обёртки
+//! над ними с аллокатором [`std::alloc::Global`].
 
+use std::alloc::{Allocator, Global};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,6 +28,7 @@ use compio::driver::{
     op::{CloseFile, ReadAt, WriteAt},
 };
 
+use super::buf::AllocBuf;
 use super::io::{IoDriver, PushErr, file_to_raw, push_and_wait, raw_to_owned};
 
 /// Режим открытия файла.
@@ -99,18 +108,42 @@ impl FileSession {
     /// Прочитать не больше `len` байт, начиная с `offset`.
     ///
     /// Пустой вектор означает, что файл на этом смещении кончился.
+    /// Эквивалент [`read_at_in`](Self::read_at_in) с аллокатором [`Global`].
     ///
     /// # Errors
     /// [`PushErr::Read`] при ошибке чтения, [`PushErr::Closed`] если файл
     /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
     pub fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, PushErr> {
+        self.read_at_in(Global, offset, len)
+    }
+
+    /// Прочитать не больше `len` байт, начиная с `offset`, своим
+    /// аллокатором `alloc` (Rust 1.100 [`Allocator`]).
+    ///
+    /// Пустой вектор означает, что файл на этом смещении кончился. Память
+    /// под результат выделяется именно `alloc` — так буфер можно взять из
+    /// своей арены или пула и не трогать глобальный аллокатор.
+    ///
+    /// # Errors
+    /// [`PushErr::Read`] при ошибке чтения, [`PushErr::Closed`] если файл
+    /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
+    pub fn read_at_in<A: Allocator + 'static>(
+        &mut self,
+        alloc: A,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8, A>, PushErr> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(Vec::new_in(alloc));
         }
-        let op = ReadAt::new(self.fd()?, offset, Vec::with_capacity(len));
+        let op = ReadAt::new(
+            self.fd()?,
+            offset,
+            AllocBuf::new(Vec::with_capacity_in(len, alloc)),
+        );
         let BufResult(res, op) = push_and_wait(&mut self.driver, op)?;
         let n = res.map_err(PushErr::Read)?;
-        let mut buf = op.into_inner();
+        let mut buf = op.into_inner().into_vec();
         debug_assert!(n <= buf.capacity(), "драйвер прочитал больше буфера");
         // SAFETY: драйвер пишет не больше capacity буфера, поэтому байты 0..n
         // гарантированно инициализированы
@@ -120,23 +153,43 @@ impl FileSession {
 
     /// Прочитать файл целиком чанками по `chunk` байт.
     ///
+    /// Эквивалент [`read_all_in`](Self::read_all_in) с аллокатором [`Global`].
+    ///
     /// # Errors
     /// [`PushErr::Read`] при ошибке чтения, [`PushErr::Closed`] если файл
     /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
     pub fn read_all(&mut self, chunk: usize) -> Result<Vec<u8>, PushErr> {
+        self.read_all_in(Global, chunk)
+    }
+
+    /// Прочитать файл целиком чанками по `chunk` байт своим аллокатором
+    /// `alloc` (Rust 1.100 [`Allocator`]).
+    ///
+    /// Весь результат (и рабочий чанк) выделяется через `alloc`.
+    ///
+    /// # Errors
+    /// [`PushErr::Read`] при ошибке чтения, [`PushErr::Closed`] если файл
+    /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
+    pub fn read_all_in<A: Allocator + Clone + 'static>(
+        &mut self,
+        alloc: A,
+        chunk: usize,
+    ) -> Result<Vec<u8, A>, PushErr> {
         let chunk = chunk.max(1);
         let fd = self.fd()?;
-        let mut out: Vec<u8> = Vec::with_capacity(chunk);
-        let mut buf: Vec<u8> = Vec::new();
+        let mut out: Vec<u8, A> = Vec::with_capacity_in(chunk, alloc.clone());
+        let mut buf: Vec<u8, A> = Vec::new_in(alloc.clone());
         let mut offset: u64 = 0;
         loop {
             if buf.capacity() < chunk {
-                buf = Vec::with_capacity(chunk);
+                buf = Vec::with_capacity_in(chunk, alloc.clone());
             }
-            let op = ReadAt::new(fd.clone(), offset, std::mem::take(&mut buf));
+            // у Vec<T, A> нет Default, поэтому выносим буфер заменой
+            let taken = std::mem::replace(&mut buf, Vec::new_in(alloc.clone()));
+            let op = ReadAt::new(fd.clone(), offset, AllocBuf::new(taken));
             let BufResult(res, op) = push_and_wait(&mut self.driver, op)?;
             let n = res.map_err(PushErr::Read)?;
-            buf = op.into_inner();
+            buf = op.into_inner().into_vec();
             if n == 0 {
                 break;
             }
@@ -153,21 +206,40 @@ impl FileSession {
     /// Записать `data` целиком, начиная с `offset`.
     ///
     /// Возвращает число записанных байт (всегда равно длине `data`, кроме
-    /// ошибки).
+    /// ошибки). Эквивалент [`write_at_in`](Self::write_at_in).
     ///
     /// # Errors
     /// [`PushErr::Write`] при ошибке записи, [`PushErr::WriteZero`], если
     /// драйвер не смог записать ни одного байта, [`PushErr::Closed`] если файл
     /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
     pub fn write_at(&mut self, offset: u64, data: impl Into<Vec<u8>>) -> Result<usize, PushErr> {
-        let mut data = data.into();
+        self.write_at_in(offset, data.into())
+    }
+
+    /// Записать вектор `data` с кастомным аллокатором целиком, начиная с
+    /// `offset` (Rust 1.100 [`Allocator`]).
+    ///
+    /// Данные не копируются в глобальный буфер: драйвер читает прямо из
+    /// памяти `data`, выделенной вашим аллокатором. Возвращает число
+    /// записанных байт (всегда равно длине `data`, кроме ошибки).
+    ///
+    /// # Errors
+    /// [`PushErr::Write`] при ошибке записи, [`PushErr::WriteZero`], если
+    /// драйвер не смог записать ни одного байта, [`PushErr::Closed`] если файл
+    /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
+    pub fn write_at_in<A: Allocator + 'static + Clone>(
+        &mut self,
+        offset: u64,
+        data: Vec<u8, A>,
+    ) -> Result<usize, PushErr> {
+        let mut data = data;
         let total = data.len();
         let mut offset = offset;
         while !data.is_empty() {
-            let op = WriteAt::new(self.fd()?, offset, data);
+            let op = WriteAt::new(self.fd()?, offset, AllocBuf::new(data));
             let BufResult(res, op) = push_and_wait(&mut self.driver, op)?;
             let n = res.map_err(PushErr::Write)?;
-            data = op.into_inner();
+            data = op.into_inner().into_vec();
             if n == 0 {
                 return Err(PushErr::WriteZero);
             }
@@ -226,11 +298,32 @@ impl Drop for FileSession {
 impl IoDriver {
     /// Прочитать файл целиком (в вызывающем потоке).
     ///
+    /// Эквивалент [`read_file_in`](Self::read_file_in) с аллокатором
+    /// [`Global`]: буфер результата — обычный `Vec<u8>`.
+    ///
     /// # Errors
     /// [`PushErr::Open`], если файл не открылся, [`PushErr::Read`] или
     /// [`PushErr::Driver`] — при ошибке чтения.
     pub fn read_file(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, PushErr> {
-        read_file_sync(path.as_ref(), self.chunk_size())
+        Self::read_file_in(Global, path, self.chunk_size())
+    }
+
+    /// Прочитать файл целиком своим аллокатором `alloc` (в вызывающем
+    /// потоке, Rust 1.100 [`Allocator`]).
+    ///
+    /// Буфер результата выделяется `alloc`: так чтение можно вести из своего
+    /// пула/арены, не трогая глобальный аллокатор.
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::read_file`].
+    pub fn read_file_in<A: Allocator + Clone + 'static>(
+        alloc: A,
+        path: impl AsRef<Path>,
+        chunk_size: usize,
+    ) -> Result<Vec<u8, A>, PushErr> {
+        let mut session = FileSession::open(path, OpenMode::Read)?;
+        let data = session.read_all_in(alloc, chunk_size);
+        with_close(data, &mut session)
     }
 
     /// Создать файл и записать в него `data` целиком (обрезая прежнее
@@ -247,6 +340,31 @@ impl IoDriver {
         write_file_sync(path.as_ref(), data.into(), OpenMode::Write)
     }
 
+    /// Создать файл и записать в него вектор `data` с кастомным аллокатором
+    /// целиком (обрезая прежнее содержимое), в вызывающем потоке (Rust 1.100
+    /// [`Allocator`]).
+    ///
+    /// Аллокатор приходит внутри `data`: драйвер пишет из этой памяти, не
+    /// копируя данные в глобальный буфер.
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::write_file`].
+    pub fn write_file_sync_in<A: Allocator + 'static + Clone>(
+        path: impl AsRef<Path>,
+        data: Vec<u8, A>,
+        mode: OpenMode,
+    ) -> Result<usize, PushErr> {
+        // для дозаписи смещение считаем до открытия: дальше файл не трогаем
+        let offset = if mode == OpenMode::Append {
+            file_len(path.as_ref())
+        } else {
+            0
+        };
+        let mut session = FileSession::open(path, mode)?;
+        let written = session.write_at_in(offset, data);
+        with_close(written, &mut session)
+    }
+
     /// Дописать `data` в конец файла, в вызывающем потоке.
     ///
     /// # Errors
@@ -260,6 +378,19 @@ impl IoDriver {
         write_file_sync(path.as_ref(), data.into(), OpenMode::Append)
     }
 
+    /// Дописать вектор `data` с кастомным аллокатором в конец файла, в
+    /// вызывающем потоке (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::append_file`].
+    pub fn append_file_in<A: Allocator + 'static + Clone>(
+        &self,
+        path: impl AsRef<Path>,
+        data: Vec<u8, A>,
+    ) -> Result<usize, PushErr> {
+        Self::write_file_sync_in(path.as_ref(), data, OpenMode::Append)
+    }
+
     /// Прочитать файл целиком в пуле драйвера.
     ///
     /// # Errors
@@ -268,8 +399,22 @@ impl IoDriver {
         &self,
         path: PathBuf,
     ) -> impl Future<Output = Result<Vec<u8>, PushErr>> + Send + 'static {
+        self.spawn_read_file_in(path, Global)
+    }
+
+    /// Прочитать файл целиком в пуле драйвера своим аллокатором `alloc`
+    /// (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::read_file`].
+    pub fn spawn_read_file_in<A: Allocator + Clone + Send + 'static>(
+        &self,
+        path: PathBuf,
+        alloc: A,
+    ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
         let chunk_size = self.chunk_size();
-        self.pool().spawn(move || read_file_sync(&path, chunk_size))
+        self.pool()
+            .spawn(move || Self::read_file_in(alloc, &path, chunk_size))
     }
 
     /// Создать файл и записать в него `data` целиком в пуле драйвера.
@@ -282,8 +427,21 @@ impl IoDriver {
         data: impl Into<Vec<u8>>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         let data = data.into();
+        self.spawn_write_file_in(path, data)
+    }
+
+    /// Создать файл и записать в него вектор `data` с кастомным аллокатором
+    /// целиком в пуле драйвера (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::write_file`].
+    pub fn spawn_write_file_in<A: Allocator + Send + 'static + Clone>(
+        &self,
+        path: PathBuf,
+        data: Vec<u8, A>,
+    ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         self.pool()
-            .spawn(move || write_file_sync(&path, data, OpenMode::Write))
+            .spawn(move || Self::write_file_sync_in(&path, data, OpenMode::Write))
     }
 
     /// Дописать `data` в конец файла в пуле драйвера.
@@ -296,8 +454,21 @@ impl IoDriver {
         data: impl Into<Vec<u8>>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         let data = data.into();
+        self.spawn_append_file_in(path, data)
+    }
+
+    /// Дописать вектор `data` с кастомным аллокатором в конец файла в пуле
+    /// драйвера (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::append_file`].
+    pub fn spawn_append_file_in<A: Allocator + Send + 'static + Clone>(
+        &self,
+        path: PathBuf,
+        data: Vec<u8, A>,
+    ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         self.pool()
-            .spawn(move || write_file_sync(&path, data, OpenMode::Append))
+            .spawn(move || Self::write_file_sync_in(&path, data, OpenMode::Append))
     }
 }
 
@@ -343,13 +514,6 @@ fn apply_platform_flags(opts: &mut std::fs::OpenOptions) {
 /// Плагин свойств открытия файла, зависящих от платформы.
 #[cfg(unix)]
 fn apply_platform_flags(_opts: &mut std::fs::OpenOptions) {}
-
-/// Прочитать файл целиком в текущем потоке.
-fn read_file_sync(path: &Path, chunk: usize) -> Result<Vec<u8>, PushErr> {
-    let mut session = FileSession::open(path, OpenMode::Read)?;
-    let data = session.read_all(chunk);
-    with_close(data, &mut session)
-}
 
 /// Записать файл в текущем потоке: создание/дозапись в зависимости от режима.
 fn write_file_sync(path: &Path, data: Vec<u8>, mode: OpenMode) -> Result<usize, PushErr> {

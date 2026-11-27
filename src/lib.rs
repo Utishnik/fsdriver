@@ -21,6 +21,16 @@
 //! плюс открытие — [`io::IoDriver::open_dir`] и
 //! [`io::IoDriver::spawn_open_dir`].
 //!
+//! # Аллокаторы (Rust 1.100)
+//! У буферных операций есть варианты `_in`, которые работают с кастомным
+//! аллокатором [`std::alloc::Allocator`]: [`file::FileSession::read_at_in`],
+//! [`file::FileSession::read_all_in`], [`file::FileSession::write_at_in`],
+//! [`io::IoDriver::read_file_in`], [`io::IoDriver::write_file_in`],
+//! [`io::IoDriver::append_file_in`] и `spawn_*_in`. Буфер результата
+//! выделяется переданным аллокатором (своя арена, пул, счётчик и т.п.).
+//! Обычные методы — тонкие обёртки над `_in`-вариантами с аллокатором
+//! [`std::alloc::Global`].
+//!
 //! Обе сессии — RAII-структуры с одинаковым контрактом:
 //!
 //! * [`file::FileSession::close`] / [`dir::DirSession::close`] — явное
@@ -81,6 +91,7 @@
     clippy::redundant_type_annotations, // не требовать убирать явные типы
 )]
 
+mod buf;
 pub mod dir;
 pub mod file;
 pub mod find_write;
