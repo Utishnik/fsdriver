@@ -1,0 +1,17 @@
+[package]
+name = "fsdriver"
+version = "0.1.0"
+edition = "2024"
+description = "IO-драйвер: RAII-сессии файлов и директорий, sync и async API поверх compio и affinitypool"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+compio = "0.19.2"
+compio-driver = {version = "0.12.5", features = ["sync"]}
+affinitypool = {git = "https://github.com/Utishnik/affinitypool.git"}
+compio_flexible_dispatch = {git = "https://github.com/Utishnik/compio_flexible_dispatch.git"}
+windows-sys = {version = "0.61.2", features = [
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Storage_FileSystem",
+    ]}
