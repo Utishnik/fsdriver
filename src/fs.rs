@@ -10,6 +10,10 @@
 //! * методы [`read_at`](AsyncFile::read_at), [`write_at`](AsyncFile::write_at)
 //!   и остальные кладут задачу в канал воркера и возвращают [`Future`],
 //!   который разрешается, когда воркер ответит;
+//! * синхронизация внутри слоя — `asyncband`: ответ воркера ждётся через
+//!   `asyncband::oneshot`, команды идут по `asyncband::mpsc` (unbounded, `send`
+//!   не ждёт), а выделенный поток воркера ждёт очередь через
+//!   `asyncband::blocking` — блокирующего `std::sync` в асинк-пути нет;
 //! * [`AsyncFile`] — [`Send`] + [`Sync`]: держать его можно в любом потоке,
 //!   сам он лишь дескриптор канала, а работа идёт в потоке воркера.
 //!
@@ -57,10 +61,12 @@ use std::future::Future;
 use std::io::SeekFrom;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Poll, Waker};
+
+use asyncband::blocking::FutureExt;
+use asyncband::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use asyncband::oneshot;
 
 use super::file::{FileSession, OpenMode};
 use super::io::PushErr;
@@ -111,15 +117,21 @@ impl AsyncFile {
     ) -> impl Future<Output = Result<AsyncFile, PushErr>> + Send + 'static {
         let path = path.as_ref().to_path_buf();
         async move {
-            let slot: Arc<Slot<Result<AsyncFile, PushErr>>> = Arc::new(Slot::new());
-            let reply = Arc::clone(&slot);
+            let (reply, answer) = oneshot::channel::<Result<AsyncFile, PushErr>>();
             let spawned = std::thread::Builder::new()
                 .name("fsdriver-async-file".to_owned())
                 .spawn(move || run_open(path, mode, reply));
             if let Err(err) = spawned {
-                slot.fill(Err(PushErr::Driver(err)));
+                // поток не запустился: отправитель уже уничтожен вместе с
+                // замыканием, отвечаем сами
+                return Err(PushErr::Driver(err));
             }
-            wait_reply(slot).await
+            // паника воркера до ответа закрывает отправителя — придёт
+            // RecvError вместо ответа, ждать вечно не придётся
+            match answer.await {
+                Ok(result) => result,
+                Err(_) => Err(PushErr::Closed),
+            }
         }
     }
 
@@ -327,166 +339,76 @@ impl AsyncFile {
 ///
 /// Клонов [`AsyncFile`] сколько угодно — они делят один [`Arc`].
 struct Inner {
-    tx: Sender<Job>,
+    tx: UnboundedSender<SessionWork>,
     path: PathBuf,
     open: Arc<AtomicBool>,
 }
 
 impl Inner {
-    /// Отправить задачу воркеру; если воркер уже умер, задача сама
-    /// отвечает [`PushErr::Closed`] — ожидающий не зависнет.
-    fn dispatch(&self, job: Job) {
-        if let Err(send_error) = self.tx.send(job) {
-            send_error.0.fail();
-        }
+    /// Отправить задачу воркеру.
+    ///
+    /// Если воркер уже умер, задача отбрасывается: отправленный в неё
+    /// `oneshot`-отправитель закроется вместе с ней, и ожидающий получит
+    /// [`PushErr::Closed`] — зависшего ожидания не бывает.
+    fn dispatch(&self, work: SessionWork) {
+        drop(self.tx.send(work));
     }
 }
 
-/// Задача для воркера асинхронного файла.
-struct Job {
-    /// Работа с сессией: вызывается с `None`, если файл уже закрыт.
-    run: SessionWork,
-    /// Ответ, если задача не выполнена: воркер умер либо задача паниковала.
-    on_fail: TaskFail,
-}
-
-/// Работа задачи: мутабельный доступ к сессии воркера.
+/// Работа задачи: мутабельный доступ к сессии воркера; вызывается с `None`,
+/// если файл уже закрыт.
 type SessionWork = Box<dyn FnOnce(&mut Option<FileSession>) + Send>;
 
-/// Ответ задачи, которую не удалось выполнить.
-type TaskFail = Box<dyn FnOnce() + Send>;
-
-impl Job {
-    /// Ответить ошибкой вместо выполнения.
-    fn fail(self) {
-        (self.on_fail)();
-    }
-}
-
-/// Одноразовый слот ответа: воркер кладёт результат, ожидающий забирает.
-struct Slot<T> {
-    state: Mutex<SlotState<T>>,
-}
-
-enum SlotState<T> {
-    /// Ответ ещё не пришёл: ждём waker от ожидающего.
-    Waiting(Option<Waker>),
-    /// Ответ готов; `None` — ответ уже забрали (повторный опрос).
-    Ready(Option<T>),
-}
-
-impl<T> Slot<T> {
-    /// Пустой слот.
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(SlotState::Waiting(None)),
-        }
-    }
-
-    /// Положить ответ и разбудить ожидающего.
-    ///
-    /// Повторный вызов (например, от защитного `Drop`) не меняет уже
-    /// положенный ответ.
-    fn fill(&self, value: T) {
-        let waker = {
-            let mut state = lock(&self.state);
-            // вынимаем прежнее состояние, чтобы не занято ли оно ожиданием
-            match std::mem::replace(&mut *state, SlotState::Ready(None)) {
-                SlotState::Waiting(waker) => {
-                    *state = SlotState::Ready(Some(value));
-                    waker
-                }
-                other => {
-                    *state = other;
-                    None
-                }
-            }
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-/// Захватить мутекс, не паникуя на отравленном локе: ответ не должен
-/// зависеть от того, упал ли с локом другой поток.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Положить задачу в канал воркера и дождаться ответа.
+/// Положить задачу в канал воркера и дождаться ответа через
+/// [`oneshot`]-канал `asyncband`.
 ///
 /// Вызывается из [`Future`], поэтому задача уходит воркеру только в момент
-/// первого опроса — так же, как тело `async fn` в `compio::fs`.
+/// первого опроса — так же, как тело `async fn` в `compio::fs`. Блокирующей
+/// синхронизации здесь нет: ожидающий лишь ждёт `oneshot`, а воркер кладёт
+/// ответ синхронным `send`.
 async fn dispatch_op<T: Send + 'static, F>(inner: Arc<Inner>, work: F) -> Result<T, PushErr>
 where
     F: FnOnce(&mut FileSession) -> Result<T, PushErr> + Send + 'static,
 {
-    let slot: Arc<Slot<Result<T, PushErr>>> = Arc::new(Slot::new());
-    let (run_slot, fail_slot) = (Arc::clone(&slot), Arc::clone(&slot));
-    inner.dispatch(Job {
-        run: Box::new(move |session: &mut Option<FileSession>| {
-            let answer = match session.as_mut() {
-                Some(session) => work(session),
-                None => Err(PushErr::Closed),
-            };
-            run_slot.fill(answer);
-        }),
-        on_fail: Box::new(move || fail_slot.fill(Err(PushErr::Closed))),
-    });
-    wait_reply(slot).await
-}
-
-/// Дождаться ответа воркера: кладёт waker в слот и просыпается, когда
-/// воркер заполнит ответ.
-async fn wait_reply<T: Send + 'static>(slot: Arc<Slot<Result<T, PushErr>>>) -> Result<T, PushErr> {
-    std::future::poll_fn(move |cx| {
-        let mut state = lock(&slot.state);
-        match &mut *state {
-            SlotState::Ready(value) => Poll::Ready(value.take().unwrap_or(Err(PushErr::Closed))),
-            SlotState::Waiting(waker) => {
-                *waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    })
-    .await
+    let (reply, answer) = oneshot::channel::<Result<T, PushErr>>();
+    inner.dispatch(Box::new(move |session: &mut Option<FileSession>| {
+        let answer = match session.as_mut() {
+            Some(session) => work(session),
+            None => Err(PushErr::Closed),
+        };
+        // получатель мог отпасть (будущее отброшено) — ответить некуда
+        drop(reply.send(answer));
+    }));
+    // закрытый отправитель (воркер умер, задача не выполнена) даёт RecvError
+    match answer.await {
+        Ok(result) => result,
+        Err(_) => Err(PushErr::Closed),
+    }
 }
 
 /// Тело потока воркера: открыть файл, отвечать на задачи, закрыть файл.
 ///
-/// Если воркер не доживёт до ответа (паника в открытии), ожидающий получит
-/// ошибку, а не вечное ожидание.
-fn run_open(path: PathBuf, mode: OpenMode, reply: Arc<Slot<Result<AsyncFile, PushErr>>>) {
-    struct FailOnDrop(Arc<Slot<Result<AsyncFile, PushErr>>>);
-    impl Drop for FailOnDrop {
-        fn drop(&mut self) {
-            self.0.fill(Err(PushErr::Closed));
-        }
-    }
-    // защита живёт до конца работы воркера: fill идемпотентен, поэтому
-    // поздний вызов не меняет уже отданный ответ
-    let _fail = FailOnDrop(Arc::clone(&reply));
-
+/// Ответ уходит через [`oneshot`]-канал `asyncband`: если воркер не доживёт
+/// до ответа (например, упадёт при открытии), отправитель закроется при
+/// раскрутке стека — ожидающий получит ошибку, а не вечное ожидание.
+fn run_open(path: PathBuf, mode: OpenMode, reply: oneshot::Sender<Result<AsyncFile, PushErr>>) {
     let open = Arc::new(AtomicBool::new(true));
     let session = match FileSession::open(&path, mode) {
         Ok(session) => session,
         Err(err) => {
-            reply.fill(Err(err));
+            drop(reply.send(Err(err)));
             return;
         }
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = unbounded();
     let inner = Arc::new(Inner {
         tx,
         path,
         open: Arc::clone(&open),
     });
-    reply.fill(Ok(AsyncFile {
+    drop(reply.send(Ok(AsyncFile {
         inner: Arc::clone(&inner),
-    }));
+    })));
     // отпускаем свою ссылку: воркер должен жить ровно столько, сколько
     // живут держатели AsyncFile, иначе канал не разорвётся никогда
     drop(inner);
@@ -495,9 +417,12 @@ fn run_open(path: PathBuf, mode: OpenMode, reply: Arc<Slot<Result<AsyncFile, Pus
 
 /// Цикл воркера: разбор задач, пока последний владелец не отпустит файл.
 ///
-/// Паника в задаче отвечает ошибкой и не роняет воркера: сессия после неё
-/// остаётся рабочей, а зависших ожиданий не бывает.
-fn run_worker(rx: mpsc::Receiver<Job>, session: FileSession, open: Arc<AtomicBool>) {
+/// Воркер — выделенный поток, поэтому ждёт очередь через
+/// [`FutureExt::block_on`] из `asyncband::blocking` — это ровно тот случай,
+/// для которого модуль создан (синхронный код, а не экзекьютор). Паника в
+/// задаче не роняет воркера: её `oneshot`-отправитель закрывается при
+/// раскрутке стека, ожидающий получает ошибку, сессия остаётся рабочей.
+fn run_worker(mut rx: UnboundedReceiver<SessionWork>, session: FileSession, open: Arc<AtomicBool>) {
     /// Гасит флаг открытости при любом выходе из потока, включая панику.
     struct CloseFlag(Arc<AtomicBool>);
     impl Drop for CloseFlag {
@@ -508,15 +433,11 @@ fn run_worker(rx: mpsc::Receiver<Job>, session: FileSession, open: Arc<AtomicBoo
     let _flag = CloseFlag(open);
 
     let mut session = Some(session);
-    while let Ok(job) = rx.recv() {
-        let Job { run, on_fail } = job;
-        let done = catch_unwind(AssertUnwindSafe(|| run(&mut session)));
-        if done.is_err() {
-            on_fail();
-        }
+    while let Ok(work) = rx.recv().block_on() {
+        drop(catch_unwind(AssertUnwindSafe(|| work(&mut session))));
     }
-    // канал разорван: последний владелец отпустил файл: сессия закроется
-    // при выходе из потока (RAII [`FileSession`])
+    // очередь пуста и все отправители ушли: последний владелец отпустил
+    // файл — сессия закроется при выходе из потока (RAII [`FileSession`])
 }
 
 #[cfg(test)]
