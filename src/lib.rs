@@ -11,7 +11,9 @@
 //!   [`io::IoDriver::open_dir`], [`io::IoDriver::create_dir`],
 //!   [`io::IoDriver::remove_dir`], [`io::IoDriver::list_dir`] (плюс
 //!   `spawn_*`);
-//! * [`find_write`] — сборка диспетчера [`find_write::build_dispatch`].
+//! * [`find_write`] — сборка диспетчера [`find_write::build_dispatch`];
+//! * [`fs`] — асинхронный слой в духе `compio::fs`:
+//!   [`fs::AsyncFile`] (см. раздел «Асинхронный слой»).
 //!
 //! У каждой директорной операции есть две версии: синхронная (в вызывающем
 //! потоке) и `spawn_*` — задача уходит в пул `affinitypool` и возвращает
@@ -51,6 +53,15 @@
 //!   бывает;
 //! * после закрытия любая операция возвращает [`io::PushErr::Closed`] вместо
 //!   работы с чужим дескриптором.
+//!
+//! # Асинхронный слой (`fs`)
+//! [`fs::AsyncFile`] — открытый файл в собственном потоке-воркере:
+//! операции возвращают [`Future`] и ждутся через [`block_on`], держатель
+//! переносим между потоками ([`Send`] + [`Sync`]). Позиционные операции
+//! ([`fs::AsyncFile::read_at`], [`fs::AsyncFile::write_at`]) и курсорные
+//! ([`fs::AsyncFile::read_cursor`], [`fs::AsyncFile::write_cursor`],
+//! [`fs::AsyncFile::seek_to`]) на месте, есть варианты `_in` с кастомным
+//! аллокатором. Подробности и пример — в модуле [`fs`].
 //!
 //! # Пример
 //! ```
@@ -125,6 +136,7 @@ mod buf;
 pub mod dir;
 pub mod file;
 pub mod find_write;
+pub mod fs;
 pub mod io;
 
 #[cfg(test)]
@@ -132,4 +144,5 @@ mod testing;
 
 pub use dir::{DirEntry, DirSession};
 pub use file::{FileSession, OpenMode};
+pub use fs::AsyncFile;
 pub use io::{DEFAULT_CHUNK, IoDriver, IoDriverConfig, PushErr, block_on};
