@@ -53,6 +53,9 @@ pub enum PushErr {
     BadName(String),
     /// Не удалось явно закрыть файл ([`compio::driver::op::CloseFile`]).
     Close(io::Error),
+    /// Не удалось переместить позицию (курсор) файла: смещение вышло за
+    /// пределы файла или метаданные прочитать не удалось.
+    Seek(io::Error),
     /// Объект уже закрыт либо его дескриптором владеют другие операции.
     Closed,
 }
@@ -68,7 +71,8 @@ impl PushErr {
             | Self::Create(err)
             | Self::Remove(err)
             | Self::List(err)
-            | Self::Close(err) => Some(err),
+            | Self::Close(err)
+            | Self::Seek(err) => Some(err),
             Self::WriteZero | Self::BadName(_) | Self::Closed => None,
         }
     }
@@ -87,6 +91,7 @@ impl fmt::Display for PushErr {
             Self::List(err) => write!(f, "не удалось прочитать директорию: {err}"),
             Self::BadName(name) => write!(f, "недопустимое имя вложенного объекта: {name:?}"),
             Self::Close(err) => write!(f, "не удалось закрыть файл: {err}"),
+            Self::Seek(err) => write!(f, "не удалось переместить позицию: {err}"),
             Self::Closed => write!(f, "объект уже закрыт или дескриптор разделяется"),
         }
     }
@@ -102,7 +107,8 @@ impl std::error::Error for PushErr {
             | Self::Create(err)
             | Self::Remove(err)
             | Self::List(err)
-            | Self::Close(err) => Some(err),
+            | Self::Close(err)
+            | Self::Seek(err) => Some(err),
             Self::WriteZero | Self::BadName(_) | Self::Closed => None,
         }
     }

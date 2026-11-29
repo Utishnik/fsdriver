@@ -25,11 +25,22 @@
 //! У буферных операций есть варианты `_in`, которые работают с кастомным
 //! аллокатором [`std::alloc::Allocator`]: [`file::FileSession::read_at_in`],
 //! [`file::FileSession::read_all_in`], [`file::FileSession::write_at_in`],
-//! [`io::IoDriver::read_file_in`], [`io::IoDriver::write_file_in`],
-//! [`io::IoDriver::append_file_in`] и `spawn_*_in`. Буфер результата
-//! выделяется переданным аллокатором (своя арена, пул, счётчик и т.п.).
-//! Обычные методы — тонкие обёртки над `_in`-вариантами с аллокатором
-//! [`std::alloc::Global`].
+//! [`file::FileSession::read_cursor_in`],
+//! [`file::FileSession::write_cursor_in`], [`io::IoDriver::read_file_in`],
+//! [`io::IoDriver::write_file_in`], [`io::IoDriver::append_file_in`],
+//! [`dir::DirSession::list_in`], [`io::IoDriver::list_dir_in`] и
+//! `spawn_*_in`. Буфер результата выделяется переданным аллокатором (своя
+//! арена, пул, счётчик и т.п.). Обычные методы — тонкие обёртки над
+//! `_in`-вариантами с аллокатором [`std::alloc::Global`], поэтому сигнатуры
+//! у пар совпадают, различается только аллокатор.
+//!
+//! # Открытый файл: курсор и std::io
+//! [`file::FileSession`] помнит текущую позицию (курсор) и реализует
+//! [`std::io::Read`], [`std::io::Write`], [`std::io::Seek`] — файл ведёт
+//! себя как [`std::fs::File`]: открывается один раз, читается и пишется
+//! подряд без переоткрытия, а закрывается явно
+//! ([`file::FileSession::close`]) или по [`Drop`]. Методы `*_at` работают
+//! с явным смещением и курсор не трогают.
 //!
 //! Обе сессии — RAII-структуры с одинаковым контрактом:
 //!
@@ -50,6 +61,25 @@
 //! driver.write_file(&path, &b"hello"[..]).expect("запись файла");
 //! let data = driver.read_file(&path).expect("чтение файла");
 //! assert_eq!(data, b"hello", "содержимое должно совпасть");
+//! # let _ = std::fs::remove_file(&path);
+//! ```
+//!
+//! Открытый файл пишется и читается подряд, без переоткрытия:
+//!
+//! ```
+//! use fsdriver::{FileSession, OpenMode};
+//! use std::io::{Read, Seek, SeekFrom, Write};
+//!
+//! # let path = std::env::temp_dir().join("fsdriver_example_cursor_zxc");
+//! # let _ = std::fs::remove_file(&path); // начать с чистого файла
+//! let mut file = FileSession::open(&path, OpenMode::ReadWrite).expect("открыть");
+//! file.write_all(b"hello ").expect("первая запись");
+//! file.write_all(b"world").expect("вторая запись");
+//! file.seek(SeekFrom::Start(0)).expect("в начало файла");
+//! let mut text = String::new();
+//! file.read_to_string(&mut text).expect("прочитать файл");
+//! assert_eq!(text, "hello world", "обе записи должны быть на месте");
+//! file.close().expect("закрыть файл");
 //! # let _ = std::fs::remove_file(&path);
 //! ```
 

@@ -6,12 +6,17 @@
 //! бывает. После закрытия любая операция возвращает [`PushErr::Closed`].
 //!
 //! Если операций с файлом несколько, удобнее [`FileSession`]: открывает файл
-//! один раз и умеет читать/писать по смещению ([`FileSession::read_at`],
-//! [`FileSession::write_at`]).
+//! один раз, помнит позицию (курсор) и позволяет читать/писать по смещению
+//! ([`FileSession::read_at`], [`FileSession::write_at`]) или подряд, двигая
+//! курсор ([`FileSession::read_cursor`], [`FileSession::write_cursor`],
+//! [`std::io::Read`], [`std::io::Write`], [`std::io::Seek`]). Закрывается
+//! явно через [`FileSession::close`] или [`Drop`] — закрывать сразу после
+//! записи не нужно.
 //!
 //! У буферных операций есть варианты `_in` с кастомным аллокатором Rust
 //! 1.100 ([`std::alloc::Allocator`]): [`FileSession::read_at_in`],
-//! [`FileSession::read_all_in`], [`FileSession::write_at_in`], а также
+//! [`FileSession::read_all_in`], [`FileSession::write_at_in`],
+//! [`FileSession::read_cursor_in`], [`FileSession::write_cursor_in`], а также
 //! [`IoDriver::read_file_in`], [`IoDriver::write_file_in`],
 //! [`IoDriver::append_file_in`] и `spawn_*_in`. Обычные методы — обёртки
 //! над ними с аллокатором [`std::alloc::Global`].
@@ -19,6 +24,7 @@
 use std::alloc::{Allocator, Global};
 use std::fmt;
 use std::future::Future;
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use compio::BufResult;
@@ -49,7 +55,7 @@ pub enum OpenMode {
     ReadWrite,
 }
 
-/// Открытый файл: один `Proactor` + один дескриптор.
+/// Открытый файл: один `Proactor` + один дескриптор + позиция (курсор).
 ///
 /// RAII-контракт:
 /// * [`FileSession::close`] — явное закрытие через операцию [`CloseFile`];
@@ -59,17 +65,37 @@ pub enum OpenMode {
 /// * после закрытия любая операция возвращает [`PushErr::Closed`] вместо
 ///   работы с чужим дескриптором.
 ///
+/// # Позиция (курсор)
+/// Как и [`std::fs::File`], сессия помнит текущую позицию: [`read_cursor`],
+/// [`write_cursor`] и трейты [`std::io::Read`], [`std::io::Write`],
+/// [`std::io::Seek`] работают именно с ней, продвигая её после каждой
+/// операции. Поэтому файл можно открыть один раз и писать в него
+/// сколько угодно раз, не переоткрывая. Методы `*_at` позицию не трогают и
+/// задают смещение явно.
+///
+/// Для [`OpenMode::Append`] курсор ставится в конец файла — так же, как это
+/// делает [`append`](std::fs::OpenOptions::append).
+///
+/// [`read_cursor`]: Self::read_cursor
+/// [`write_cursor`]: Self::write_cursor
+///
 /// Тип не является `Send`: им можно пользоваться только в том потоке, где он
 /// был открыт.
 pub struct FileSession {
     driver: Proactor,
     /// [`None`] после [`FileSession::close`].
     fd: Option<SharedFd<OwnedFd>>,
+    /// Путь, запомненный при открытии (нужен для [`SeekFrom::End`]).
+    path: PathBuf,
+    /// Текущая позиция (курсор).
+    position: u64,
 }
 
 impl fmt::Debug for FileSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileSession")
+            .field("path", &self.path)
+            .field("position", &self.position)
             .field("open", &self.is_open())
             .finish_non_exhaustive()
     }
@@ -82,14 +108,118 @@ impl FileSession {
     /// [`PushErr::Open`], если файл не открылся, [`PushErr::Driver`] — если
     /// не удалось создать `Proactor` или привязать к нему дескриптор.
     pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> Result<Self, PushErr> {
+        let path = path.as_ref().to_path_buf();
         let mut driver = Proactor::new().map_err(PushErr::Driver)?;
-        let fd = open_fd(&mut driver, path.as_ref(), mode)?;
+        let fd = open_fd(&mut driver, &path, mode)?;
         let fd = SharedFd::new(fd);
         driver.attach(fd.as_raw_fd()).map_err(PushErr::Driver)?;
+        // курсор: в конец для дозаписи, в начало — во всех остальных режимах
+        let position = if mode == OpenMode::Append {
+            file_len(&path)
+        } else {
+            0
+        };
         Ok(Self {
             driver,
             fd: Some(fd),
+            path,
+            position,
         })
+    }
+
+    /// Путь файла, запомненный при открытии.
+    pub fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    /// Текущая позиция (курсор), с которой работают [`read_cursor`] и
+    /// [`write_cursor`].
+    ///
+    /// [`read_cursor`]: Self::read_cursor
+    /// [`write_cursor`]: Self::write_cursor
+    pub const fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Поставить курсор в `position` без проверок.
+    ///
+    /// Для перемещения относительно начала/конца/текущей позиции есть
+    /// [`seek_to`](Self::seek_to).
+    pub const fn set_position(&mut self, position: u64) {
+        self.position = position;
+    }
+
+    /// Переместить курсор относительно начала, конца или текущей позиции.
+    ///
+    /// Возвращает новую позицию; сама позиция обновляется только при успехе.
+    ///
+    /// # Errors
+    /// [`PushErr::Seek`], если итоговая позиция вышла за пределы файла
+    /// (отрицательная), [`PushErr::Closed`] — если файл закрыт.
+    pub fn seek_to(&mut self, from: SeekFrom) -> Result<u64, PushErr> {
+        // проверяем, что дескриптор ещё наш
+        self.fd()?;
+        let position = match from {
+            SeekFrom::Start(pos) => pos,
+            SeekFrom::Current(delta) => shift(self.position, delta)?,
+            SeekFrom::End(delta) => shift(file_len(&self.path), delta)?,
+        };
+        self.position = position;
+        Ok(position)
+    }
+
+    /// Прочитать не больше `len` байт в позиции курсора и продвинуть его на
+    /// прочитанное.
+    ///
+    /// Пустой вектор означает, что файл на этом смещении кончился (EOF).
+    ///
+    /// # Errors
+    /// Те же, что и у [`read_at`](Self::read_at).
+    pub fn read_cursor(&mut self, len: usize) -> Result<Vec<u8>, PushErr> {
+        self.read_cursor_in(Global, len)
+    }
+
+    /// Вариант [`read_cursor`](Self::read_cursor) со своим аллокатором
+    /// (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`read_at`](Self::read_at).
+    pub fn read_cursor_in<A: Allocator + 'static>(
+        &mut self,
+        alloc: A,
+        len: usize,
+    ) -> Result<Vec<u8, A>, PushErr> {
+        let start = self.position;
+        let data = self.read_at_in(alloc, start, len)?;
+        self.position = start + data.len() as u64;
+        Ok(data)
+    }
+
+    /// Записать `data` в позиции курсора и продвинуть его на записанное.
+    ///
+    /// Возвращает число записанных байт (всегда равно длине `data`, кроме
+    /// ошибки).
+    ///
+    /// # Errors
+    /// Те же, что и у [`write_at`](Self::write_at).
+    pub fn write_cursor(&mut self, data: impl Into<Vec<u8>>) -> Result<usize, PushErr> {
+        self.write_cursor_in(data.into())
+    }
+
+    /// Вариант [`write_cursor`](Self::write_cursor) для вектора с кастомным
+    /// аллокатором (Rust 1.100 [`Allocator`]): данные пишутся из памяти
+    /// `data` без копирования в глобальный буфер.
+    ///
+    /// # Errors
+    /// Те же, что и у [`write_at`](Self::write_at).
+    pub fn write_cursor_in<A: Allocator + 'static>(
+        &mut self,
+        data: Vec<u8, A>,
+    ) -> Result<usize, PushErr> {
+        let start = self.position;
+        let written = self.write_at_in(start, data)?;
+        self.position = start + written as u64;
+        Ok(written)
     }
 
     /// Открыт ли файл.
@@ -227,7 +357,7 @@ impl FileSession {
     /// [`PushErr::Write`] при ошибке записи, [`PushErr::WriteZero`], если
     /// драйвер не смог записать ни одного байта, [`PushErr::Closed`] если файл
     /// закрыт, [`PushErr::Driver`] — при ошибке драйвера.
-    pub fn write_at_in<A: Allocator + 'static + Clone>(
+    pub fn write_at_in<A: Allocator + 'static>(
         &mut self,
         offset: u64,
         data: Vec<u8, A>,
@@ -246,9 +376,18 @@ impl FileSession {
             if n >= data.len() {
                 break;
             }
-            // частичная запись: оставляем в буфере только ещё не записанное
-            let rest = data.split_off(n);
-            data = rest;
+            // частичная запись: отбрасываем уже записанный префикс, сдвигая
+            // хвост влево внутри того же буфера (клонировать аллокатор не
+            // нужно — split_off у Vec<T, A> требует A: Clone)
+            let rest_len = data.len() - n;
+            // SAFETY: src = dst + n лежит внутри буфера, ptr::copy разрешает
+            // перекрытие; u8: Copy, поэтому после сдвига байты 0..rest_len
+            // инициализированы, а rest_len <= len <= capacity
+            unsafe {
+                let dst = data.as_mut_ptr();
+                std::ptr::copy(dst.add(n), dst, rest_len);
+                data.set_len(rest_len);
+            }
             offset += n as u64;
         }
         Ok(total)
@@ -295,6 +434,41 @@ impl Drop for FileSession {
     }
 }
 
+// === std::io трейты: файл ведёт себя как std::fs::File ===
+
+impl std::io::Read for FileSession {
+    /// Прочитать не больше `buf.len()` байт в позиции курсора, продвинув её
+    /// на прочитанное. `Ok(0)` — конец файла.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let data = self.read_cursor(buf.len()).map_err(io::Error::other)?;
+        let n = data.len();
+        buf[..n].copy_from_slice(&data);
+        Ok(n)
+    }
+}
+
+impl std::io::Write for FileSession {
+    /// Записать `buf` в позиции курсора, продвинув её на записанное.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_cursor(buf).map_err(io::Error::other)
+    }
+
+    /// Синхронизации с диском у драйвера нет — всегда успех.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for FileSession {
+    /// Переместить курсор (`std::io::SeekFrom`), вернуть новую позицию.
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.seek_to(pos).map_err(io::Error::other)
+    }
+}
+
 impl IoDriver {
     /// Прочитать файл целиком (в вызывающем потоке).
     ///
@@ -305,7 +479,7 @@ impl IoDriver {
     /// [`PushErr::Open`], если файл не открылся, [`PushErr::Read`] или
     /// [`PushErr::Driver`] — при ошибке чтения.
     pub fn read_file(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, PushErr> {
-        Self::read_file_in(Global, path, self.chunk_size())
+        self.read_file_in(Global, path)
     }
 
     /// Прочитать файл целиком своим аллокатором `alloc` (в вызывающем
@@ -317,13 +491,11 @@ impl IoDriver {
     /// # Errors
     /// Те же, что и у [`IoDriver::read_file`].
     pub fn read_file_in<A: Allocator + Clone + 'static>(
+        &self,
         alloc: A,
         path: impl AsRef<Path>,
-        chunk_size: usize,
     ) -> Result<Vec<u8, A>, PushErr> {
-        let mut session = FileSession::open(path, OpenMode::Read)?;
-        let data = session.read_all_in(alloc, chunk_size);
-        with_close(data, &mut session)
+        read_file_sync_in(alloc, path.as_ref(), self.chunk_size())
     }
 
     /// Создать файл и записать в него `data` целиком (обрезая прежнее
@@ -337,7 +509,7 @@ impl IoDriver {
         path: impl AsRef<Path>,
         data: impl Into<Vec<u8>>,
     ) -> Result<usize, PushErr> {
-        write_file_sync(path.as_ref(), data.into(), OpenMode::Write)
+        write_file_sync_in(path.as_ref(), data.into(), OpenMode::Write)
     }
 
     /// Создать файл и записать в него вектор `data` с кастомным аллокатором
@@ -345,24 +517,19 @@ impl IoDriver {
     /// [`Allocator`]).
     ///
     /// Аллокатор приходит внутри `data`: драйвер пишет из этой памяти, не
-    /// копируя данные в глобальный буфер.
+    /// копируя данные в глобальный буфер. Файл при этом открывается,
+    /// записывается и закрывается — если нужно держать файл открытым,
+    /// возьмите [`FileSession`] и пишите через
+    /// [`write_cursor`](FileSession::write_cursor).
     ///
     /// # Errors
     /// Те же, что и у [`IoDriver::write_file`].
-    pub fn write_file_sync_in<A: Allocator + 'static + Clone>(
+    pub fn write_file_in<A: Allocator + 'static>(
+        &self,
         path: impl AsRef<Path>,
         data: Vec<u8, A>,
-        mode: OpenMode,
     ) -> Result<usize, PushErr> {
-        // для дозаписи смещение считаем до открытия: дальше файл не трогаем
-        let offset = if mode == OpenMode::Append {
-            file_len(path.as_ref())
-        } else {
-            0
-        };
-        let mut session = FileSession::open(path, mode)?;
-        let written = session.write_at_in(offset, data);
-        with_close(written, &mut session)
+        write_file_sync_in(path.as_ref(), data, OpenMode::Write)
     }
 
     /// Дописать `data` в конец файла, в вызывающем потоке.
@@ -375,7 +542,7 @@ impl IoDriver {
         path: impl AsRef<Path>,
         data: impl Into<Vec<u8>>,
     ) -> Result<usize, PushErr> {
-        write_file_sync(path.as_ref(), data.into(), OpenMode::Append)
+        write_file_sync_in(path.as_ref(), data.into(), OpenMode::Append)
     }
 
     /// Дописать вектор `data` с кастомным аллокатором в конец файла, в
@@ -383,12 +550,12 @@ impl IoDriver {
     ///
     /// # Errors
     /// Те же, что и у [`IoDriver::append_file`].
-    pub fn append_file_in<A: Allocator + 'static + Clone>(
+    pub fn append_file_in<A: Allocator + 'static>(
         &self,
         path: impl AsRef<Path>,
         data: Vec<u8, A>,
     ) -> Result<usize, PushErr> {
-        Self::write_file_sync_in(path.as_ref(), data, OpenMode::Append)
+        write_file_sync_in(path.as_ref(), data, OpenMode::Append)
     }
 
     /// Прочитать файл целиком в пуле драйвера.
@@ -414,7 +581,7 @@ impl IoDriver {
     ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
         let chunk_size = self.chunk_size();
         self.pool()
-            .spawn(move || Self::read_file_in(alloc, &path, chunk_size))
+            .spawn(move || read_file_sync_in(alloc, &path, chunk_size))
     }
 
     /// Создать файл и записать в него `data` целиком в пуле драйвера.
@@ -435,13 +602,13 @@ impl IoDriver {
     ///
     /// # Errors
     /// Те же, что и у [`IoDriver::write_file`].
-    pub fn spawn_write_file_in<A: Allocator + Send + 'static + Clone>(
+    pub fn spawn_write_file_in<A: Allocator + Send + 'static>(
         &self,
         path: PathBuf,
         data: Vec<u8, A>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         self.pool()
-            .spawn(move || Self::write_file_sync_in(&path, data, OpenMode::Write))
+            .spawn(move || write_file_sync_in(&path, data, OpenMode::Write))
     }
 
     /// Дописать `data` в конец файла в пуле драйвера.
@@ -462,13 +629,13 @@ impl IoDriver {
     ///
     /// # Errors
     /// Те же, что и у [`IoDriver::append_file`].
-    pub fn spawn_append_file_in<A: Allocator + Send + 'static + Clone>(
+    pub fn spawn_append_file_in<A: Allocator + Send + 'static>(
         &self,
         path: PathBuf,
         data: Vec<u8, A>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         self.pool()
-            .spawn(move || Self::write_file_sync_in(&path, data, OpenMode::Append))
+            .spawn(move || write_file_sync_in(&path, data, OpenMode::Append))
     }
 }
 
@@ -515,8 +682,25 @@ fn apply_platform_flags(opts: &mut std::fs::OpenOptions) {
 #[cfg(unix)]
 fn apply_platform_flags(_opts: &mut std::fs::OpenOptions) {}
 
-/// Записать файл в текущем потоке: создание/дозапись в зависимости от режима.
-fn write_file_sync(path: &Path, data: Vec<u8>, mode: OpenMode) -> Result<usize, PushErr> {
+/// Прочитать файл целиком в текущем потоке (открыть → прочитать чанками →
+/// закрыть).
+fn read_file_sync_in<A: Allocator + Clone + 'static>(
+    alloc: A,
+    path: &Path,
+    chunk: usize,
+) -> Result<Vec<u8, A>, PushErr> {
+    let mut session = FileSession::open(path, OpenMode::Read)?;
+    let data = session.read_all_in(alloc, chunk);
+    with_close(data, &mut session)
+}
+
+/// Записать файл в текущем потоке (открыть → записать → закрыть):
+/// создание/дозапись в зависимости от режима.
+fn write_file_sync_in<A: Allocator + 'static>(
+    path: &Path,
+    data: Vec<u8, A>,
+    mode: OpenMode,
+) -> Result<usize, PushErr> {
     // для дозаписи смещение считаем до открытия: дальше файл не трогаем
     let offset = if mode == OpenMode::Append {
         file_len(path)
@@ -524,7 +708,7 @@ fn write_file_sync(path: &Path, data: Vec<u8>, mode: OpenMode) -> Result<usize, 
         0
     };
     let mut session = FileSession::open(path, mode)?;
-    let written = session.write_at(offset, data);
+    let written = session.write_at_in(offset, data);
     with_close(written, &mut session)
 }
 
@@ -540,14 +724,193 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
 
+/// Сдвинуть позицию на `delta` и проверить, что результат не меньше нуля.
+fn shift(current: u64, delta: i64) -> Result<u64, PushErr> {
+    let position = i128::from(current) + i128::from(delta);
+    if position < 0 {
+        Err(PushErr::Seek(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "позиция в файле не может быть меньше нуля",
+        )))
+    } else {
+        Ok(position as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::io::block_on;
-    use super::super::testing::{cleanup_file, test_path};
+    use super::super::testing::{CountingAlloc, cleanup_file, test_path};
     use super::*;
 
     #[cfg(windows)]
     use super::super::testing::{try_open_exclusive, wait_until_free};
+
+    /// Файл можно держать открытым и писать/читать подряд — как в std.
+    #[test]
+    fn session_cursor_works_like_std_file() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let path = test_path("file", "cursor");
+        cleanup_file(&path);
+
+        // запись в несколько вызовов без переоткрытия
+        let mut file = FileSession::open(&path, OpenMode::Write).expect("открытие на запись");
+        assert_eq!(file.position(), 0, "курсор свежего файла в начале");
+        file.write_all(b"hello ").expect("первая запись");
+        assert_eq!(file.position(), 6, "курсор сдвинулся на длину записи");
+        file.write_all(b"world").expect("вторая запись");
+        assert_eq!(file.position(), 11, "курсор после второй записи");
+        assert!(file.is_open(), "файл остаётся открытым между записями");
+        file.close().expect("закрытие после записи");
+
+        // чтение: до конца, затем с позиции
+        let mut file = FileSession::open(&path, OpenMode::Read).expect("открытие на чтение");
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("чтение до конца");
+        assert_eq!(text, "hello world", "обе записи подряд на месте");
+        let pos = file.seek(SeekFrom::Start(6)).expect("seek в середину");
+        assert_eq!(pos, 6, "seek возвращает новую позицию");
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).expect("чтение хвоста");
+        assert_eq!(tail, b"world".to_vec(), "чтение продолжается с позиции");
+
+        // свой seek_to: конец файла и ошибка на отрицательную позицию
+        let end = file.seek_to(SeekFrom::End(0)).expect("seek_to в конец");
+        assert_eq!(end, 11, "конец файла — 11 байт");
+        let err = file
+            .seek_to(SeekFrom::End(-100))
+            .expect_err("позиция меньше нуля должна падать");
+        assert!(
+            matches!(err, PushErr::Seek(_)),
+            "ожидалась ошибка Seek, получено {err:?}"
+        );
+        assert_eq!(file.position(), 11, "при ошибке позиция не меняется");
+
+        file.close().expect("закрытие");
+        cleanup_file(&path);
+    }
+
+    /// Курсор: курсорные методы читают/пишут ровно в текущей позиции.
+    #[test]
+    fn session_cursor_methods_track_position() {
+        let path = test_path("file", "cursor_methods");
+        cleanup_file(&path);
+        let driver = IoDriver::new();
+        driver
+            .write_file(&path, &b"0123456789"[..])
+            .expect("write_file должен записать файл");
+
+        let mut session = FileSession::open(&path, OpenMode::Read)
+            .expect("FileSession::open должен открыть файл");
+        let head = session
+            .read_cursor(4)
+            .expect("read_cursor должен прочитать кусок");
+        assert_eq!(head, b"0123".to_vec(), "read_cursor(4) от начала");
+        assert_eq!(session.position(), 4, "курсор сдвинулся на 4");
+        let tail = session
+            .read_cursor(100)
+            .expect("read_cursor должен читать до конца");
+        assert_eq!(tail, b"456789".to_vec(), "остаток файла с позиции");
+        assert_eq!(session.position(), 10, "курсор в конце файла");
+
+        // курсорные операции не мешают read_at с явным смещением
+        let part = session
+            .read_at(0, 3)
+            .expect("read_at не должен двигать курсор");
+        assert_eq!(part, b"012".to_vec(), "read_at(0, 3) игнорирует курсор");
+        assert_eq!(session.position(), 10, "read_at не двигает курсор");
+
+        // запись курсором в открытый на чтение файл невозможна
+        let err = session
+            .write_cursor(&b"x"[..])
+            .expect_err("запись в файл на чтение должна падать");
+        assert!(
+            matches!(err, PushErr::Write(_)),
+            "ожидалась ошибка Write, получено {err:?}"
+        );
+
+        session.close().expect("close должен закрыть файл");
+        cleanup_file(&path);
+    }
+
+    /// Буферы с кастомным аллокатором (allocator API, Rust 1.100): чтение
+    /// выделяет память аллокатором, запись идёт из такого буфера, после
+    /// drop всех векторов освобождается ровно столько же, сколько выделено.
+    #[test]
+    fn custom_allocator_buffers_roundtrip() {
+        let path = test_path("file", "alloc_api");
+        cleanup_file(&path);
+        let driver = IoDriver::new();
+        let alloc = CountingAlloc::default();
+
+        // запись из вектора кастомного аллокатора
+        let mut payload: Vec<u8, CountingAlloc> = Vec::with_capacity_in(13, alloc.clone());
+        payload.extend_from_slice(b"allocator api");
+        let written = driver
+            .write_file_in(&path, payload)
+            .expect("write_file_in должен записать файл");
+        assert_eq!(written, 13, "write_file_in должен записать все байты");
+
+        // чтение в вектор кастомного аллокатора
+        let data = driver
+            .read_file_in(alloc.clone(), &path)
+            .expect("read_file_in должен прочитать файл");
+        assert_eq!(
+            data.as_slice(),
+            &b"allocator api"[..],
+            "read_file_in возвращает содержимое файла"
+        );
+
+        // async-вариант прокидывает аллокатор так же
+        let fut = driver.spawn_read_file_in(path.clone(), alloc.clone());
+        let data2 = block_on(fut).expect("spawn_read_file_in должен прочитать файл");
+        assert_eq!(
+            data2.as_slice(),
+            &b"allocator api"[..],
+            "spawn_read_file_in возвращает то же содержимое"
+        );
+
+        // сессионные операции
+        let mut session =
+            FileSession::open(&path, OpenMode::Read).expect("открытие файла на чтение");
+        let part = session
+            .read_at_in(alloc.clone(), 0, 9)
+            .expect("read_at_in должен прочитать кусок");
+        assert_eq!(part.as_slice(), &b"allocator"[..], "read_at_in(0, 9)");
+        session.set_position(9);
+        let cur = session
+            .read_cursor_in(alloc.clone(), 100)
+            .expect("read_cursor_in должен прочитать остаток");
+        assert_eq!(cur.as_slice(), &b" api"[..], "read_cursor_in с позиции 9");
+        assert_eq!(session.position(), 13, "курсор должен стать в конец файла");
+        let all = session
+            .read_all_in(alloc.clone(), 4)
+            .expect("read_all_in должен прочитать весь файл");
+        assert_eq!(
+            all.as_slice(),
+            &b"allocator api"[..],
+            "read_all_in читает файл целиком"
+        );
+        session.close().expect("close должен закрыть файл");
+
+        // всё, что выделил аллокатор, должно освободиться после drop
+        let allocated = alloc.allocations();
+        assert!(allocated > 0, "аллокатор должен был выделять память");
+        drop(data);
+        drop(data2);
+        drop(part);
+        drop(cur);
+        drop(all);
+        assert_eq!(
+            alloc.deallocations(),
+            allocated,
+            "после drop всех буферов освободиться должно ровно столько, \
+             сколько выделено"
+        );
+
+        cleanup_file(&path);
+    }
 
     #[test]
     fn read_write_append_roundtrip() {

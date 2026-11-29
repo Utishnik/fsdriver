@@ -1,9 +1,49 @@
-//! Общие хелперы для тестов [`crate`]: пути тестовых объектов,
-//! уборка за собой и (на Windows) проверка того, что дескриптор действительно
-//! закрыт.
+//! Общие хелперы для тестов [`crate`]: пути тестовых объектов, уборка за
+//! собой, (на Windows) проверка того, что дескриптор действительно закрыт,
+//! и счётчик-аллокатор для проверки allocator API.
 
+use std::alloc::{AllocError, Allocator, Global, Layout};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Тестовый аллокатор: считает выделения/освобождения и делегирует в
+/// [`Global`].
+///
+/// Клоны делят счётчики, поэтому можно клонировать его в каждый буфер и
+/// сверить итоги после освобождения всех векторов.
+#[derive(Clone, Default)]
+pub(crate) struct CountingAlloc {
+    allocations: Arc<AtomicUsize>,
+    deallocations: Arc<AtomicUsize>,
+}
+
+impl CountingAlloc {
+    /// Сколько блоков выделено.
+    pub(crate) fn allocations(&self) -> usize {
+        self.allocations.load(Ordering::Relaxed)
+    }
+
+    /// Сколько блоков освобождено.
+    pub(crate) fn deallocations(&self) -> usize {
+        self.deallocations.load(Ordering::Relaxed)
+    }
+}
+
+unsafe impl Allocator for CountingAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocations.fetch_add(1, Ordering::Relaxed);
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        self.deallocations.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: контракт deallocate выполняется вызывающей стороной
+        unsafe { Global.deallocate(ptr, layout) };
+    }
+}
 
 /// Путь к тестовому объекту: уникален для процесса и вида теста.
 pub(crate) fn test_path(kind: &str, name: &str) -> PathBuf {

@@ -28,7 +28,14 @@
 //! дескриптор забирается ровно в одном из двух мест (`close()` или `Drop`),
 //! поэтому двойного закрытия не бывает, а после закрытия любая операция
 //! возвращает [`PushErr::Closed`].
+//!
+//! У чтения директории есть вариант с кастомным аллокатором Rust 1.100
+//! ([`Allocator`]): [`DirSession::list_in`], [`DirSession::spawn_list_in`],
+//! [`IoDriver::list_dir_in`], [`IoDriver::spawn_list_dir_in`] — вектор
+//! [`DirEntry`] выделяется переданным аллокатором. Обычные методы —
+//! обёртки с [`Global`].
 
+use std::alloc::{Allocator, Global};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
@@ -111,12 +118,23 @@ impl DirSession {
 
     /// Прочитать содержимое директории, отсортированное по имени.
     ///
+    /// Эквивалент [`list_in`](Self::list_in) с аллокатором [`Global`].
+    ///
     /// # Errors
     /// [`PushErr::List`] если директорию прочитать не удалось,
     /// [`PushErr::Closed`] — если сессия закрыта.
     pub fn list(&self) -> Result<Vec<DirEntry>, PushErr> {
+        self.list_in(Global)
+    }
+
+    /// Прочитать содержимое директории своим аллокатором `alloc`
+    /// (Rust 1.100 [`Allocator`]): вектор [`DirEntry`] выделяется `alloc`.
+    ///
+    /// # Errors
+    /// Те же, что и у [`DirSession::list`].
+    pub fn list_in<A: Allocator>(&self, alloc: A) -> Result<Vec<DirEntry, A>, PushErr> {
         self.ensure_open()?;
-        read_dir(&self.path)
+        read_dir_in(alloc, &self.path)
     }
 
     /// Создать вложенную директорию с именем `name`.
@@ -194,14 +212,29 @@ impl DirSession {
     /// пуле `affinitypool`. Ждать результат через
     /// [`block_on`](crate::block_on).
     ///
+    /// Эквивалент [`spawn_list_in`](Self::spawn_list_in) с аллокатором
+    /// [`Global`].
+    ///
     /// # Errors
     /// Те же, что и у [`DirSession::list`].
     pub fn spawn_list(
         &self,
     ) -> impl Future<Output = Result<Vec<DirEntry>, PushErr>> + Send + 'static {
+        self.spawn_list_in(Global)
+    }
+
+    /// Вариант [`spawn_list`](Self::spawn_list) со своим аллокатором
+    /// `alloc` (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`DirSession::list`].
+    pub fn spawn_list_in<A: Allocator + Send + 'static>(
+        &self,
+        alloc: A,
+    ) -> impl Future<Output = Result<Vec<DirEntry, A>, PushErr>> + Send + 'static {
         let path = self.ensure_open().map(|()| self.path.clone());
         self.driver.pool().spawn(move || match path {
-            Ok(path) => read_dir(&path),
+            Ok(path) => read_dir_in(alloc, &path),
             Err(err) => Err(err),
         })
     }
@@ -363,10 +396,27 @@ impl IoDriver {
     /// Прочитать содержимое директории, отсортированное по имени (в
     /// вызывающем потоке).
     ///
+    /// Эквивалент [`list_dir_in`](Self::list_dir_in) с аллокатором
+    /// [`Global`].
+    ///
     /// # Errors
     /// [`PushErr::List`], если директорию прочитать не удалось.
     pub fn list_dir(&self, path: impl AsRef<Path>) -> Result<Vec<DirEntry>, PushErr> {
-        read_dir(path.as_ref())
+        self.list_dir_in(Global, path)
+    }
+
+    /// Прочитать содержимое директории своим аллокатором `alloc` (в
+    /// вызывающем потоке, Rust 1.100 [`Allocator`]): вектор [`DirEntry`]
+    /// выделяется `alloc`.
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::list_dir`].
+    pub fn list_dir_in<A: Allocator>(
+        &self,
+        alloc: A,
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<DirEntry, A>, PushErr> {
+        read_dir_in(alloc, path.as_ref())
     }
 
     /// Создать директорию в пуле драйвера.
@@ -417,13 +467,29 @@ impl IoDriver {
 
     /// Прочитать содержимое директории в пуле драйвера.
     ///
+    /// Эквивалент [`spawn_list_dir_in`](Self::spawn_list_dir_in) с
+    /// аллокатором [`Global`].
+    ///
     /// # Errors
     /// Те же, что и у [`IoDriver::list_dir`].
     pub fn spawn_list_dir(
         &self,
         path: PathBuf,
     ) -> impl Future<Output = Result<Vec<DirEntry>, PushErr>> + Send + 'static {
-        self.pool().spawn(move || read_dir(&path))
+        self.spawn_list_dir_in(path, Global)
+    }
+
+    /// Вариант [`spawn_list_dir`](Self::spawn_list_dir) со своим
+    /// аллокатором `alloc` (Rust 1.100 [`Allocator`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`IoDriver::list_dir`].
+    pub fn spawn_list_dir_in<A: Allocator + Send + 'static>(
+        &self,
+        path: PathBuf,
+        alloc: A,
+    ) -> impl Future<Output = Result<Vec<DirEntry, A>, PushErr>> + Send + 'static {
+        self.pool().spawn(move || read_dir_in(alloc, &path))
     }
 }
 
@@ -437,10 +503,12 @@ fn create_dir_sync(path: &Path, recursive: bool) -> Result<(), PushErr> {
     res.map_err(PushErr::Create)
 }
 
-/// Прочитать содержимое директории, отсортированное по имени.
-fn read_dir(path: &Path) -> Result<Vec<DirEntry>, PushErr> {
+/// Прочитать содержимое директории своим аллокатором `alloc`, отсортировать
+/// по имени: и сам вектор, и сортировка работают с памятью `alloc`
+/// (Rust 1.100 [`Allocator`]).
+fn read_dir_in<A: Allocator>(alloc: A, path: &Path) -> Result<Vec<DirEntry, A>, PushErr> {
     let entries = std::fs::read_dir(path).map_err(PushErr::List)?;
-    let mut out = Vec::new();
+    let mut out: Vec<DirEntry, A> = Vec::new_in(alloc);
     for entry in entries {
         let entry = entry.map_err(PushErr::List)?;
         let is_dir = entry.file_type().map_err(PushErr::List)?.is_dir();
@@ -525,7 +593,7 @@ fn open_dir_raw(path: &Path) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::super::io::block_on;
-    use super::super::testing::{cleanup_dir, cleanup_file, test_path};
+    use super::super::testing::{CountingAlloc, cleanup_dir, cleanup_file, test_path};
     use super::*;
 
     #[cfg(windows)]
@@ -581,6 +649,74 @@ mod tests {
             .expect("remove_dir_all должен удалить директорию с файлом");
         assert!(!root.exists(), "корневая директория должна исчезнуть");
 
+        cleanup_dir(&root);
+    }
+
+    /// Чтение директории своим аллокатором (allocator API, Rust 1.100):
+    /// вектор [`DirEntry`] выделяется им же и после drop освобождается.
+    #[test]
+    fn list_dir_in_uses_custom_allocator() {
+        let root = test_path("dir", "alloc_api");
+        cleanup_dir(&root);
+        let driver = IoDriver::new();
+        driver
+            .create_dir_all(&root)
+            .expect("create_dir_all должен создать директорию");
+        driver
+            .write_file(root.join("a.txt"), &b"a"[..])
+            .expect("write_file должен записать файл");
+        driver
+            .create_dir(root.join("b"))
+            .expect("create_dir должен создать поддиректорию");
+
+        let alloc = CountingAlloc::default();
+
+        // через драйвер
+        let entries = driver
+            .list_dir_in(alloc.clone(), &root)
+            .expect("list_dir_in должен прочитать содержимое");
+        assert_eq!(entries.len(), 2, "должно быть ровно два элемента");
+        assert_eq!(
+            entries[0].name,
+            OsString::from("a.txt"),
+            "сортировка по имени"
+        );
+        assert!(entries[1].is_dir, "b — директория");
+
+        // через сессию
+        let mut session = driver
+            .open_dir(&root)
+            .expect("open_dir должен открыть директорию");
+        let entries2 = session
+            .list_in(alloc.clone())
+            .expect("list_in должен прочитать содержимое");
+        assert_eq!(entries2.len(), 2, "сессия видит те же два элемента");
+
+        // в пуле драйвера
+        let fut = driver.spawn_list_dir_in(root.clone(), alloc.clone());
+        let entries3 = block_on(fut).expect("spawn_list_dir_in должен прочитать содержимое");
+        assert_eq!(entries3.len(), 2, "async чтение видит те же два элемента");
+
+        // в пуле через сессию
+        let fut = session.spawn_list_in(alloc.clone());
+        let entries4 = block_on(fut).expect("spawn_list_in должен прочитать содержимое");
+        assert_eq!(entries4.len(), 2, "async сессия видит те же два элемента");
+
+        // всё, что выделил аллокатор, должно освободиться после drop
+        let allocated = alloc.allocations();
+        assert!(allocated > 0, "аллокатор должен был выделять память");
+        drop(entries);
+        drop(entries2);
+        drop(entries3);
+        drop(entries4);
+        assert_eq!(
+            alloc.deallocations(),
+            allocated,
+            "после drop всех векторов освободиться должно ровно столько, \
+             сколько выделено"
+        );
+
+        session.close().expect("close должен закрыть директорию");
         cleanup_dir(&root);
     }
 

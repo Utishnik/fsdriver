@@ -25,7 +25,7 @@ pub(crate) struct AllocBuf<A: Allocator> {
 
 impl<A: Allocator> AllocBuf<A> {
     /// Обернуть вектор-буфер.
-    pub(crate) fn new(inner: Vec<u8, A>) -> Self {
+    pub(crate) const fn new(inner: Vec<u8, A>) -> Self {
         Self { inner }
     }
 
