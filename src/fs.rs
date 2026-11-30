@@ -503,22 +503,17 @@ impl<A: Allocator> fmt::Debug for AsyncDir<A> {
     }
 }
 
-/// Общий [`IoDriver`] всех [`AsyncDir`].
+/// Общий [`IoDriver`] всех [`AsyncDir`]: создаётся один раз на процесс.
 ///
 /// [`DirSession`] устроена с драйвером — ради его пула для `spawn_*`-
-/// операций. Слой `AsyncDir` их не показывает (все операции идут в потоке
-/// воркера), поэтому пула фактически не используется: создаётся один раз
-/// на процесс, минимальный — одним потоком.
+/// операций; слой `AsyncDir` их не показывает (все операции идут в потоке
+/// воркера). Конфигурация пула — полная ([`IoDriverConfig`]) и задаётся
+/// до первого обращения через [`AsyncDir::init_pool`]: выигрывает первый
+/// вызов — этот или первый [`AsyncDir::open`] с [`IoDriverConfig::default`].
+static SHARED_DRIVER: OnceLock<IoDriver> = OnceLock::new();
+
 fn shared_driver() -> &'static IoDriver {
-    static DRIVER: OnceLock<IoDriver> = OnceLock::new();
-    DRIVER.get_or_init(|| {
-        IoDriver::with_config(IoDriverConfig {
-            num_threads: Some(1),
-            thread_per_core: false,
-            shards: 1,
-            ..IoDriverConfig::default()
-        })
-    })
+    SHARED_DRIVER.get_or_init(IoDriver::new)
 }
 
 /// Открытие директории с аллокатором [`Global`]: [`open`](Self::open).
@@ -538,6 +533,32 @@ impl AsyncDir<Global> {
         path: impl AsRef<Path>,
     ) -> impl Future<Output = Result<AsyncDir<Global>, PushErr>> + Send + 'static {
         Self::open_in(Global, path)
+    }
+
+    /// Полностью настроить пул общего драйвера директорий: все поля
+    /// [`IoDriverConfig`] — число потоков, привязка к ядрам, размер стека,
+    /// число шардов, размер чанка.
+    ///
+    /// Драйвер создаётся один раз на процесс, поэтому выигрывает первый
+    /// вызов: либо этот, либо первый [`open`](Self::open), если настройка
+    /// не понадобилась. Повторный вызов (и вызов после первого открытия)
+    /// возвращает `false` — настройка игнорируется.
+    ///
+    /// ```
+    /// use fsdriver::{AsyncDir, IoDriverConfig};
+    ///
+    /// // до первого открытия директории пул ещё можно настроить
+    /// let _configured = AsyncDir::init_pool(IoDriverConfig {
+    ///     num_threads: Some(4),
+    ///     ..IoDriverConfig::default()
+    /// });
+    /// ```
+    pub fn init_pool(config: IoDriverConfig) -> bool {
+        // пул не строим зря, если драйвер уже создан
+        if SHARED_DRIVER.get().is_some() {
+            return false;
+        }
+        SHARED_DRIVER.set(IoDriver::with_config(config)).is_ok()
     }
 }
 
@@ -1346,5 +1367,120 @@ mod tests {
         );
 
         cleanup_dir(&root);
+    }
+
+    /// Настройка пула общего драйвера — «первый вызов побеждает»:
+    /// повторный `init_pool` отклоняется, а драйвер от настройки
+    /// не ломается: директория открывается, читается и закрывается.
+    #[test]
+    fn async_dir_init_pool_first_call_wins() {
+        let first = AsyncDir::init_pool(IoDriverConfig::default());
+        let second = AsyncDir::init_pool(IoDriverConfig {
+            num_threads: Some(2),
+            ..IoDriverConfig::default()
+        });
+        assert!(
+            !second,
+            "повторная настройка пула должна отклоняться (первый вызов: {first})"
+        );
+
+        let root = test_path("fs", "dir_pool");
+        cleanup_dir(&root);
+        std::fs::create_dir(&root).expect("подготовить тестовую директорию");
+        std::fs::write(root.join("pool.txt"), b"p").expect("создать файл-заполнитель");
+
+        let dir = block_on(AsyncDir::open(&root)).expect("open должен открыть директорию");
+        let entries = block_on(dir.list()).expect("list должен прочитать содержимое");
+        assert!(
+            entries.iter().any(|e| e.name == "pool.txt"),
+            "файл pool.txt должен быть в списке"
+        );
+        block_on(dir.close()).expect("close должен закрыть директорию");
+
+        cleanup_dir(&root);
+    }
+
+    /// Тест на 8 потоках: конфиг `num_threads: Some(8)` даёт пул ровно
+    /// из 8 воркеров, а восемь потоков параллельно работают со слоем —
+    /// в каждом своя задача в пул, свой файл и своя директория.
+    #[test]
+    fn async_layer_eight_threads() {
+        let cfg = IoDriverConfig {
+            num_threads: Some(8),
+            thread_per_core: false,
+            ..IoDriverConfig::default()
+        };
+
+        // настройка тем же конфигом, что принимает init_pool
+        let local = IoDriver::with_config(cfg.clone());
+        assert_eq!(
+            local.pool().num_threads(),
+            8,
+            "конфиг num_threads: Some(8) должен давать пул из 8 воркеров"
+        );
+
+        // общий драйвер директорий пытаемся поставить на 8; если его уже
+        // настроил другой тест — сверять нечего, конфиг там уже задан
+        let shared_won = AsyncDir::init_pool(cfg);
+        if shared_won {
+            assert_eq!(
+                shared_driver().pool().num_threads(),
+                8,
+                "общий пул директорий должен получить настроенные 8 воркеров"
+            );
+        }
+
+        let mut threads = Vec::new();
+        for i in 0..8 {
+            let local = local.clone();
+            threads.push(std::thread::spawn(move || {
+                // по задаче в 8-поточный пул: восемь ожидающих задач
+                // не переполняют его
+                let task = local.spawn(move || i * i);
+                assert_eq!(
+                    block_on(task),
+                    i * i,
+                    "задача пула должна вернуть i*i для потока {i}"
+                );
+
+                // файл: запись → чтение → закрытие
+                let path = test_path("fs", &format!("t8_file_{i}"));
+                cleanup_file(&path);
+                let file = block_on(AsyncFile::open(&path, OpenMode::ReadWrite))
+                    .expect("open должен открыть файл");
+                let payload = format!("thread-{i}").into_bytes();
+                let n =
+                    block_on(file.write_cursor(payload.as_slice())).expect("запись должна пройти");
+                assert_eq!(n, payload.len(), "write_cursor пишет все байты");
+                let data = block_on(file.read_at(0, 100)).expect("чтение должно пройти");
+                assert_eq!(
+                    data.as_slice(),
+                    payload.as_slice(),
+                    "прочитанное должно совпасть с записанным в потоке {i}"
+                );
+                block_on(file.close()).expect("close должен закрыть файл");
+                cleanup_file(&path);
+
+                // директория: создать → листинг → удалить → закрыть
+                let root = test_path("fs", &format!("t8_dir_{i}"));
+                cleanup_dir(&root);
+                std::fs::create_dir(&root).expect("подготовить тестовую директорию");
+                let dir = block_on(AsyncDir::open(&root)).expect("open должен открыть директорию");
+                block_on(dir.create_dir("child")).expect("create_dir должен создать поддиректорию");
+                let entries = block_on(dir.list()).expect("list должен прочитать содержимое");
+                assert!(
+                    entries.iter().any(|e| e.name == "child"),
+                    "child должна быть в списке потока {i}"
+                );
+                block_on(dir.remove_dir("child")).expect("remove_dir должен удалить поддиректорию");
+                block_on(dir.close()).expect("close должен закрыть директорию");
+                cleanup_dir(&root);
+            }));
+        }
+        for (i, thread) in threads.into_iter().enumerate() {
+            if thread.join().is_err() {
+                panic!("поток {i} должен завершиться без паники");
+            }
+        }
     }
 }
