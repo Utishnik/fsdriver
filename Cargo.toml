@@ -16,3 +16,4 @@ windows-sys = {version = "0.61.2", features = [
         "Win32_Security",
         "Win32_Storage_FileSystem",
     ]}
+triomphe = "0.1.17"

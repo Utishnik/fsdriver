@@ -32,8 +32,17 @@
 //! * после закрытия любая операция возвращает [`PushErr::Closed`] вместо
 //!   работы с чужим дескриптором.
 //!
-//! У буферных операций есть варианты `_in` с кастомным аллокатором Rust
-//! 1.100 ([`std::alloc::Allocator`]): [`read_at_in`](AsyncFile::read_at_in),
+//! Тип параметризован аллокатором Rust 1.100 ([`std::alloc::Allocator`]),
+//! по умолчанию [`Global`]: [`open_in`](AsyncFile::open_in) и
+//! [`create_in`](AsyncFile::create_in) открывают файл с аллокатором `A`.
+//! Аллокатор сквозной — им выделяются задачи воркера (боксы команд) и
+//! буферы обычных методов ([`read_at`](AsyncFile::read_at),
+//! [`read_cursor`](AsyncFile::read_cursor),
+//! [`write_at`](AsyncFile::write_at),
+//! [`write_cursor`](AsyncFile::write_cursor)).
+//!
+//! У буферных операций есть варианты `_in` со своим аллокатором буфера
+//! (может отличаться от аллокатора файла): [`read_at_in`](AsyncFile::read_at_in),
 //! [`write_at_in`](AsyncFile::write_at_in),
 //! [`read_cursor_in`](AsyncFile::read_cursor_in),
 //! [`write_cursor_in`](AsyncFile::write_cursor_in). Аллокатор переезжает в
@@ -61,8 +70,8 @@ use std::future::Future;
 use std::io::SeekFrom;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use triomphe::Arc;
 
 use asyncband::blocking::FutureExt;
 use asyncband::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -88,21 +97,30 @@ use super::io::PushErr;
 ///
 /// Тип является [`Send`] и [`Sync`]: им можно пользоваться из любого
 /// потока, сама сессия поток не покидает.
+///
+/// Параметр `A` — аллокатор файла ([`std::alloc::Allocator`], по умолчанию
+/// [`Global`]): им выделяются задачи воркера и буферы обычных методов.
+/// Должен быть [`Clone`] (нужен каждому клона [`AsyncFile`]), [`Send`] +
+/// [`Sync`] (переезжает в поток воркера) и `'static`.
 #[derive(Clone)]
-pub struct AsyncFile {
-    inner: Arc<Inner>,
+pub struct AsyncFile<A: Allocator = Global> {
+    inner: Arc<Inner<A>>,
 }
 
-impl fmt::Debug for AsyncFile {
+impl<A: Allocator> fmt::Debug for AsyncFile<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncFile")
             .field("path", &self.inner.path)
-            .field("open", &self.is_open())
+            // поле, а не is_open(): тот метод требует более широких границ
+            .field("open", &self.inner.open.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
 
-impl AsyncFile {
+/// Открытие с аллокатором [`Global`]: [`open`](Self::open) /
+/// [`create`](Self::create). Свой аллокатор — у
+/// [`open_in`](AsyncFile::open_in) / [`create_in`](AsyncFile::create_in).
+impl AsyncFile<Global> {
     /// Открыть файл в заданном режиме.
     ///
     /// Возвращает [`Future`]: поток воркера запускается в момент первого
@@ -114,13 +132,50 @@ impl AsyncFile {
     pub fn open(
         path: impl AsRef<Path>,
         mode: OpenMode,
-    ) -> impl Future<Output = Result<AsyncFile, PushErr>> + Send + 'static {
+    ) -> impl Future<Output = Result<AsyncFile<Global>, PushErr>> + Send + 'static {
+        Self::open_in(Global, path, mode)
+    }
+
+    /// Создать файл и открыть его на запись с обрезкой прежнего содержимого
+    /// ([`OpenMode::Write`]).
+    ///
+    /// # Errors
+    /// Те же, что и у [`open`](Self::open).
+    pub fn create(
+        path: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<AsyncFile<Global>, PushErr>> + Send + 'static {
+        Self::open(path, OpenMode::Write)
+    }
+}
+
+impl<A> AsyncFile<A>
+where
+    A: Allocator + Clone + Send + Sync + 'static,
+{
+    /// Открыть файл в заданном режиме с аллокатором `alloc`
+    /// (Rust 1.100 [`Allocator`]).
+    ///
+    /// Аллокатор сквозной: им выделяются задачи воркера (боксы команд) и
+    /// буферы обычных методов ([`read_at`](Self::read_at) и т.п.); варианты
+    /// `_in` могут передать и другой аллокатор буфера.
+    ///
+    /// Возвращает [`Future`]: поток воркера запускается в момент первого
+    /// опроса, а файл считается открытым, когда будущее разрешится в `Ok`.
+    ///
+    /// # Errors
+    /// [`PushErr::Open`], если файл не открылся, [`PushErr::Driver`] — если
+    /// не удалось запустить поток воркера.
+    pub fn open_in(
+        alloc: A,
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+    ) -> impl Future<Output = Result<AsyncFile<A>, PushErr>> + Send + 'static {
         let path = path.as_ref().to_path_buf();
         async move {
-            let (reply, answer) = oneshot::channel::<Result<AsyncFile, PushErr>>();
+            let (reply, answer) = oneshot::channel::<Result<AsyncFile<A>, PushErr>>();
             let spawned = std::thread::Builder::new()
                 .name("fsdriver-async-file".to_owned())
-                .spawn(move || run_open(path, mode, reply));
+                .spawn(move || run_open(path, mode, alloc, reply));
             if let Err(err) = spawned {
                 // поток не запустился: отправитель уже уничтожен вместе с
                 // замыканием, отвечаем сами
@@ -136,14 +191,15 @@ impl AsyncFile {
     }
 
     /// Создать файл и открыть его на запись с обрезкой прежнего содержимого
-    /// ([`OpenMode::Write`]).
+    /// ([`OpenMode::Write`]) и аллокатором `alloc`.
     ///
     /// # Errors
-    /// Те же, что и у [`open`](Self::open).
-    pub fn create(
+    /// Те же, что и у [`open_in`](Self::open_in).
+    pub fn create_in(
+        alloc: A,
         path: impl AsRef<Path>,
-    ) -> impl Future<Output = Result<AsyncFile, PushErr>> + Send + 'static {
-        Self::open(path, OpenMode::Write)
+    ) -> impl Future<Output = Result<AsyncFile<A>, PushErr>> + Send + 'static {
+        Self::open_in(alloc, path, OpenMode::Write)
     }
 
     /// Путь файла, запомненный при открытии.
@@ -161,7 +217,8 @@ impl AsyncFile {
     /// трогается).
     ///
     /// Пустой вектор означает, что файл на этом смещении кончился.
-    /// Эквивалент [`read_at_in`](Self::read_at_in) с аллокатором [`Global`].
+    /// Эквивалент [`read_at_in`](Self::read_at_in) с аллокатором файла
+    /// (см. [`open_in`](Self::open_in)).
     ///
     /// # Errors
     /// [`PushErr::Read`] при ошибке чтения, [`PushErr::Closed`] — если файл
@@ -170,24 +227,25 @@ impl AsyncFile {
         &self,
         offset: u64,
         len: usize,
-    ) -> impl Future<Output = Result<Vec<u8>, PushErr>> + Send + 'static {
-        self.read_at_in(Global, offset, len)
+    ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
+        self.read_at_in(self.inner.alloc.clone(), offset, len)
     }
 
     /// Вариант [`read_at`](Self::read_at) со своим аллокатором `alloc`
     /// (Rust 1.100 [`Allocator`], должен быть [`Send`]: переезжает в поток
     /// воркера).
     ///
-    /// Память под результат выделяется именно `alloc`.
+    /// Память под результат выделяется именно `alloc` — он может отличаться
+    /// от аллокатора файла.
     ///
     /// # Errors
     /// Те же, что и у [`read_at`](Self::read_at).
-    pub fn read_at_in<A: Allocator + Send + 'static>(
+    pub fn read_at_in<B: Allocator + Send + 'static>(
         &self,
-        alloc: A,
+        alloc: B,
         offset: u64,
         len: usize,
-    ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
+    ) -> impl Future<Output = Result<Vec<u8, B>, PushErr>> + Send + 'static {
         dispatch_op(Arc::clone(&self.inner), move |session: &mut FileSession| {
             session.read_at_in(alloc, offset, len)
         })
@@ -196,7 +254,8 @@ impl AsyncFile {
     /// Записать `data` целиком, начиная с `offset` (позиция не трогается).
     ///
     /// Возвращает число записанных байт (всегда равно длине `data`, кроме
-    /// ошибки).
+    /// ошибки). `data` копируется в буфер, выданный аллокатором файла; без
+    /// копирования — [`write_at_in`](Self::write_at_in).
     ///
     /// # Errors
     /// [`PushErr::Write`] при ошибке записи, [`PushErr::WriteZero`] — если
@@ -205,9 +264,9 @@ impl AsyncFile {
     pub fn write_at(
         &self,
         offset: u64,
-        data: impl Into<Vec<u8>>,
+        data: impl AsRef<[u8]>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
-        let data = data.into();
+        let data = as_owned_buf(data, &self.inner.alloc);
         self.write_at_in(offset, data)
     }
 
@@ -217,10 +276,10 @@ impl AsyncFile {
     ///
     /// # Errors
     /// Те же, что и у [`write_at`](Self::write_at).
-    pub fn write_at_in<A: Allocator + Send + 'static>(
+    pub fn write_at_in<B: Allocator + Send + 'static>(
         &self,
         offset: u64,
-        data: Vec<u8, A>,
+        data: Vec<u8, B>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         dispatch_op(Arc::clone(&self.inner), move |session: &mut FileSession| {
             session.write_at_in(offset, data)
@@ -231,14 +290,15 @@ impl AsyncFile {
     /// прочитанное.
     ///
     /// Пустой вектор означает, что файл на этом смещении кончился (EOF).
+    /// Буфер результата собирается аллокатором файла.
     ///
     /// # Errors
     /// Те же, что и у [`read_at`](Self::read_at).
     pub fn read_cursor(
         &self,
         len: usize,
-    ) -> impl Future<Output = Result<Vec<u8>, PushErr>> + Send + 'static {
-        self.read_cursor_in(Global, len)
+    ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
+        self.read_cursor_in(self.inner.alloc.clone(), len)
     }
 
     /// Вариант [`read_cursor`](Self::read_cursor) со своим аллокатором
@@ -246,11 +306,11 @@ impl AsyncFile {
     ///
     /// # Errors
     /// Те же, что и у [`read_at`](Self::read_at).
-    pub fn read_cursor_in<A: Allocator + Send + 'static>(
+    pub fn read_cursor_in<B: Allocator + Send + 'static>(
         &self,
-        alloc: A,
+        alloc: B,
         len: usize,
-    ) -> impl Future<Output = Result<Vec<u8, A>, PushErr>> + Send + 'static {
+    ) -> impl Future<Output = Result<Vec<u8, B>, PushErr>> + Send + 'static {
         dispatch_op(Arc::clone(&self.inner), move |session: &mut FileSession| {
             session.read_cursor_in(alloc, len)
         })
@@ -259,15 +319,16 @@ impl AsyncFile {
     /// Записать `data` в позиции курсора и продвинуть его на записанное.
     ///
     /// Возвращает число записанных байт (всегда равно длине `data`, кроме
-    /// ошибки).
+    /// ошибки). `data` копируется в буфер, выданный аллокатором файла; без
+    /// копирования — [`write_cursor_in`](Self::write_cursor_in).
     ///
     /// # Errors
     /// Те же, что и у [`write_at`](Self::write_at).
     pub fn write_cursor(
         &self,
-        data: impl Into<Vec<u8>>,
+        data: impl AsRef<[u8]>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
-        let data = data.into();
+        let data = as_owned_buf(data, &self.inner.alloc);
         self.write_cursor_in(data)
     }
 
@@ -276,9 +337,9 @@ impl AsyncFile {
     ///
     /// # Errors
     /// Те же, что и у [`write_at`](Self::write_at).
-    pub fn write_cursor_in<A: Allocator + Send + 'static>(
+    pub fn write_cursor_in<B: Allocator + Send + 'static>(
         &self,
-        data: Vec<u8, A>,
+        data: Vec<u8, B>,
     ) -> impl Future<Output = Result<usize, PushErr>> + Send + 'static {
         dispatch_op(Arc::clone(&self.inner), move |session: &mut FileSession| {
             session.write_cursor_in(data)
@@ -335,50 +396,75 @@ impl AsyncFile {
     }
 }
 
-/// Общее состояние файла: канал воркеру, путь и флаг открытости.
+/// Общее состояние файла: канал воркеру, путь, флаг открытости и
+/// аллокатор задач воркера.
 ///
 /// Клонов [`AsyncFile`] сколько угодно — они делят один [`Arc`].
-struct Inner {
-    tx: UnboundedSender<SessionWork>,
+struct Inner<A: Allocator> {
+    tx: UnboundedSender<SessionWork<A>>,
     path: PathBuf,
     open: Arc<AtomicBool>,
+    /// Аллокатор файла: им боксуются задачи воркера (и буферы обычных
+    /// методов — через [`AsyncFile::read_at`] и т.п.).
+    alloc: A,
 }
 
-impl Inner {
+impl<A: Allocator> Inner<A> {
     /// Отправить задачу воркеру.
     ///
     /// Если воркер уже умер, задача отбрасывается: отправленный в неё
     /// `oneshot`-отправитель закроется вместе с ней, и ожидающий получит
     /// [`PushErr::Closed`] — зависшего ожидания не бывает.
-    fn dispatch(&self, work: SessionWork) {
+    fn dispatch(&self, work: SessionWork<A>) {
         drop(self.tx.send(work));
     }
 }
 
 /// Работа задачи: мутабельный доступ к сессии воркера; вызывается с `None`,
-/// если файл уже закрыт.
-type SessionWork = Box<dyn FnOnce(&mut Option<FileSession>) + Send>;
+/// если файл уже закрыт. Бокс выделяется аллокатором файла — поэтому
+/// [`AsyncFile`] несёт параметр `A`.
+type SessionWork<A> = Box<dyn FnOnce(&mut Option<FileSession>) + Send, A>;
+
+/// Скопировать данные в вектор, выданный аллокатором `alloc`.
+///
+/// Обычные методы записи принимают `impl AsRef<[u8]>` (срез, массив, вектор),
+/// но задача уходит в поток воркера — значению нужен собственный буфер.
+/// Без копирования данных можно передать своё через [`AsyncFile::write_at_in`].
+fn as_owned_buf<A: Allocator + Clone>(data: impl AsRef<[u8]>, alloc: &A) -> Vec<u8, A> {
+    let slice = data.as_ref();
+    let mut buf = Vec::with_capacity_in(slice.len(), alloc.clone());
+    buf.extend_from_slice(slice);
+    buf
+}
 
 /// Положить задачу в канал воркера и дождаться ответа через
 /// [`oneshot`]-канал `asyncband`.
+///
+/// Задача боксуется аллокатором файла (`inner.alloc`).
 ///
 /// Вызывается из [`Future`], поэтому задача уходит воркеру только в момент
 /// первого опроса — так же, как тело `async fn` в `compio::fs`. Блокирующей
 /// синхронизации здесь нет: ожидающий лишь ждёт `oneshot`, а воркер кладёт
 /// ответ синхронным `send`.
-async fn dispatch_op<T: Send + 'static, F>(inner: Arc<Inner>, work: F) -> Result<T, PushErr>
+async fn dispatch_op<A, T, F>(inner: Arc<Inner<A>>, work: F) -> Result<T, PushErr>
 where
+    A: Allocator + Clone + Send + Sync + 'static,
+    T: Send + 'static,
     F: FnOnce(&mut FileSession) -> Result<T, PushErr> + Send + 'static,
 {
     let (reply, answer) = oneshot::channel::<Result<T, PushErr>>();
-    inner.dispatch(Box::new(move |session: &mut Option<FileSession>| {
-        let answer = match session.as_mut() {
-            Some(session) => work(session),
-            None => Err(PushErr::Closed),
-        };
-        // получатель мог отпасть (будущее отброшено) — ответить некуда
-        drop(reply.send(answer));
-    }));
+    let task: SessionWork<A> = Box::new_in(
+        move |session: &mut Option<FileSession>| {
+            let answer = match session.as_mut() {
+                Some(session) => work(session),
+                None => Err(PushErr::Closed),
+            };
+            // получатель мог отпасть (будущее отброшено) — ответить некуда
+            drop(reply.send(answer));
+        },
+        inner.alloc.clone(),
+    );
+    inner.dispatch(task);
     // закрытый отправитель (воркер умер, задача не выполнена) даёт RecvError
     match answer.await {
         Ok(result) => result,
@@ -391,7 +477,14 @@ where
 /// Ответ уходит через [`oneshot`]-канал `asyncband`: если воркер не доживёт
 /// до ответа (например, упадёт при открытии), отправитель закроется при
 /// раскрутке стека — ожидающий получит ошибку, а не вечное ожидание.
-fn run_open(path: PathBuf, mode: OpenMode, reply: oneshot::Sender<Result<AsyncFile, PushErr>>) {
+fn run_open<A>(
+    path: PathBuf,
+    mode: OpenMode,
+    alloc: A,
+    reply: oneshot::Sender<Result<AsyncFile<A>, PushErr>>,
+) where
+    A: Allocator + Send + Sync + 'static,
+{
     let open = Arc::new(AtomicBool::new(true));
     let session = match FileSession::open(&path, mode) {
         Ok(session) => session,
@@ -405,6 +498,7 @@ fn run_open(path: PathBuf, mode: OpenMode, reply: oneshot::Sender<Result<AsyncFi
         tx,
         path,
         open: Arc::clone(&open),
+        alloc,
     });
     drop(reply.send(Ok(AsyncFile {
         inner: Arc::clone(&inner),
@@ -422,7 +516,11 @@ fn run_open(path: PathBuf, mode: OpenMode, reply: oneshot::Sender<Result<AsyncFi
 /// для которого модуль создан (синхронный код, а не экзекьютор). Паника в
 /// задаче не роняет воркера: её `oneshot`-отправитель закрывается при
 /// раскрутке стека, ожидающий получает ошибку, сессия остаётся рабочей.
-fn run_worker(mut rx: UnboundedReceiver<SessionWork>, session: FileSession, open: Arc<AtomicBool>) {
+fn run_worker<A: Allocator>(
+    mut rx: UnboundedReceiver<SessionWork<A>>,
+    session: FileSession,
+    open: Arc<AtomicBool>,
+) {
     /// Гасит флаг открытости при любом выходе из потока, включая панику.
     struct CloseFlag(Arc<AtomicBool>);
     impl Drop for CloseFlag {
@@ -615,6 +713,60 @@ mod tests {
             allocated,
             "после drop всех буферов освободиться должно ровно столько, \
              сколько выделено"
+        );
+
+        cleanup_file(&path);
+    }
+
+    /// Аллокатор файла сквозной ([`AsyncFile::open_in`]): им боксуются
+    /// задачи воркера и собираются буферы обычных методов; после закрытия и
+    /// drop всех буферов освобождается ровно столько, сколько выделено.
+    #[test]
+    fn async_file_open_in_allocator_is_end_to_end() {
+        let path = test_path("fs", "open_in");
+        cleanup_file(&path);
+        let alloc = CountingAlloc::default();
+
+        assert_send_sync::<AsyncFile<CountingAlloc>>();
+        let file = block_on(AsyncFile::open_in(
+            alloc.clone(),
+            &path,
+            OpenMode::ReadWrite,
+        ))
+        .expect("open_in должен открыть файл");
+
+        // запись обычным методом: и буфер `data`, и задача воркера
+        // выделяются аллокатором файла
+        let n = block_on(file.write_cursor(&b"allocator"[..])).expect("запись должна пройти");
+        assert_eq!(n, 9, "write_cursor пишет все байты");
+        assert!(
+            alloc.allocations() > 0,
+            "задачи воркера и буферы должны выделяться аллокатором файла"
+        );
+
+        let data = block_on(file.read_at(0, 100)).expect("read_at должен прочитать файл");
+        assert_eq!(
+            data.as_slice(),
+            &b"allocator"[..],
+            "read_at возвращает содержимое файла"
+        );
+
+        block_on(file.close()).expect("close должен закрыть файл");
+        drop(data);
+
+        // воркер освобождает бокс задачи после её выполнения — даём ему
+        // время, затем сверяем счётчики
+        for _ in 0..50 {
+            if alloc.deallocations() == alloc.allocations() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            alloc.deallocations(),
+            alloc.allocations(),
+            "после close и drop всех буферов освободиться должно ровно \
+             столько, сколько выделено"
         );
 
         cleanup_file(&path);
