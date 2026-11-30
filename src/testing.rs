@@ -1,6 +1,6 @@
 //! Общие хелперы для тестов [`crate`]: пути тестовых объектов, уборка за
 //! собой, (на Windows) проверка того, что дескриптор действительно закрыт,
-//! и счётчик-аллокатор для проверки allocator API.
+//! счётчик-аллокатор для проверки allocator API и арена `bumpalo`.
 
 use std::alloc::{AllocError, Allocator, Global, Layout};
 use std::io;
@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bumpalo::Bump;
 
 /// Тестовый аллокатор: считает выделения/освобождения и делегирует в
 /// [`Global`].
@@ -42,6 +44,68 @@ unsafe impl Allocator for CountingAlloc {
         self.deallocations.fetch_add(1, Ordering::Relaxed);
         // SAFETY: контракт deallocate выполняется вызывающей стороной
         unsafe { Global.deallocate(ptr, layout) };
+    }
+}
+
+/// Аллокатор-арена `bumpalo` для тестов: память выделяется куском из арены
+/// и не освобождается по отдельным блокам — arena сбрасывается целиком при
+/// удалении обёртки (её клоны живут в буферах и задачах воркера).
+///
+/// Клон получает **свежую арену** (у `Bump` нет клонирования), но счётчик
+/// выделенных байт у клонов общий — по нему тест видит, что арена реально
+/// работала.
+///
+/// Обёртка, как и сам `Bump`, намеренно **не `Sync`**: этого достаточно
+/// для [`AsyncFile::open_in`](crate::AsyncFile::open_in) — границы аллокатора
+/// ослаблены до `Allocator + Clone + Send + 'static`, — а
+/// `AsyncFile<BumpAlloc>` остаётся [`Send`].
+pub(crate) struct BumpAlloc {
+    bump: Bump,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl BumpAlloc {
+    /// Новая пустая арена с нулевым счётчиком.
+    pub(crate) fn new() -> Self {
+        Self {
+            bump: Bump::new(),
+            bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Сколько байт выделено из всех арен этого аллокатора (включая клоны).
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for BumpAlloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for BumpAlloc {
+    fn clone(&self) -> Self {
+        // свежая арена на каждого клона: память бампа не переносится между
+        // аренами, а счётчик остаётся общим
+        Self {
+            bump: Bump::new(),
+            bytes: Arc::clone(&self.bytes),
+        }
+    }
+}
+
+unsafe impl Allocator for BumpAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = self.bump.try_alloc_layout(layout).map_err(|_| AllocError)?;
+        self.bytes.fetch_add(layout.size(), Ordering::Relaxed);
+        // `try_alloc_layout` вернул указатель на `layout.size()` байт
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
+        // бамп не освобождает по отдельности: арена умрёт вместе с обёрткой
     }
 }
 
