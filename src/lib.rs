@@ -13,7 +13,7 @@
 //!   `spawn_*`);
 //! * [`find_write`] — сборка диспетчера [`find_write::build_dispatch`];
 //! * [`fs`] — асинхронный слой в духе `compio::fs`:
-//!   [`fs::AsyncFile`] (см. раздел «Асинхронный слой»).
+//!   [`fs::AsyncFile`] и [`fs::AsyncDir`] (см. раздел «Асинхронный слой»).
 //!
 //! У каждой директорной операции есть две версии: синхронная (в вызывающем
 //! потоке) и `spawn_*` — задача уходит в пул `affinitypool` и возвращает
@@ -55,16 +55,19 @@
 //!   работы с чужим дескриптором.
 //!
 //! # Асинхронный слой (`fs`)
-//! [`fs::AsyncFile`] — открытый файл в собственном потоке-воркере:
-//! операции возвращают [`Future`] и ждутся через [`block_on`], держатель
-//! переносим между потоками ([`Send`]; [`Sync`] у типа — свойство
-//! аллокатора и выполняется при `A: Sync`). Позиционные операции
-//! ([`fs::AsyncFile::read_at`], [`fs::AsyncFile::write_at`]) и курсорные
-//! ([`fs::AsyncFile::read_cursor`], [`fs::AsyncFile::write_cursor`],
-//! [`fs::AsyncFile::seek_to`]) на месте, есть варианты `_in` с кастомным
-//! аллокатором. Тип параметризован аллокатором ([`fs::AsyncFile::open_in`],
-//! по умолчанию [`std::alloc::Global`]): им боксуются задачи воркера и
-//! собираются буферы обычных методов; от аллокатора требуются только
+//! [`fs::AsyncFile`] и [`fs::AsyncDir`] — открытые файл и директория
+//! в собственном потоке-воркере: операции возвращают [`Future`] и ждутся
+//! через [`block_on`], держатели переносимы между потоками ([`Send`];
+//! [`Sync`] у типа — свойство аллокатора и выполняется при `A: Sync`).
+//! У файла — позиционные операции ([`fs::AsyncFile::read_at`],
+//! [`fs::AsyncFile::write_at`]) и курсорные ([`fs::AsyncFile::read_cursor`],
+//! [`fs::AsyncFile::write_cursor`], [`fs::AsyncFile::seek_to`]), у
+//! директории — [`fs::AsyncDir::list`], [`fs::AsyncDir::create_dir`] и
+//! [`fs::AsyncDir::remove_dir`]; есть варианты `_in` с кастомным
+//! аллокатором. Типы параметризованы аллокатором
+//! ([`fs::AsyncFile::open_in`], [`fs::AsyncDir::open_in`], по умолчанию
+//! [`std::alloc::Global`]): им боксуются задачи воркера и собираются
+//! буферы обычных методов; от аллокатора требуются только
 //! [`Allocator`](std::alloc::Allocator) + [`Clone`] + [`Send`] + `'static`
 //! (`Sync` не нужен — например, арена `bumpalo` подходит). Подробности и
 //! пример — в модуле [`fs`].
@@ -150,5 +153,5 @@ mod testing;
 
 pub use dir::{DirEntry, DirSession};
 pub use file::{FileSession, OpenMode};
-pub use fs::AsyncFile;
+pub use fs::{AsyncDir, AsyncFile};
 pub use io::{DEFAULT_CHUNK, IoDriver, IoDriverConfig, PushErr, block_on};

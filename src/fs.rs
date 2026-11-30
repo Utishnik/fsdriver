@@ -1,23 +1,25 @@
-//! Асинхронный файловый слой — по образцу `compio::fs`.
+//! Асинхронный слой — по образцу `compio::fs`: файлы и директории.
 //!
-//! Модуль даёт [`AsyncFile`]: открытый файл, чьи операции возвращают
-//! [`Future`] и ждутся через [`block_on`](crate::block_on) (или любой другой
-//! экзекьютор). Устройство слоя:
+//! Модуль даёт [`AsyncFile`] и [`AsyncDir`]: открытый файл или директория,
+//! чьи операции возвращают [`Future`] и ждутся через
+//! [`block_on`](crate::block_on) (или любой другой экзекьютор). Устройство
+//! слоя:
 //!
-//! * [`AsyncFile::open`] запускает собственный поток-воркер, внутри
-//!   которого открывается [`FileSession`] — она
-//!   (и её `Proactor`) никогда не покидает этот поток;
+//! * [`AsyncFile::open`] и [`AsyncDir::open`] запускают собственный
+//!   поток-воркер, внутри которого открывается сессия ([`FileSession`],
+//!   [`DirSession`]) — она (и её `Proactor`) никогда не покидает этот
+//!   поток;
 //! * методы [`read_at`](AsyncFile::read_at), [`write_at`](AsyncFile::write_at)
-//!   и остальные кладут задачу в канал воркера и возвращают [`Future`],
-//!   который разрешается, когда воркер ответит;
+//!   и остальные (у директорий — [`list`](AsyncDir::list),
+//!   [`create_dir`](AsyncDir::create_dir)) кладут задачу в канал воркера и
+//!   возвращают [`Future`], который разрешается, когда воркер ответит;
 //! * синхронизация внутри слоя — `asyncband`: ответ воркера ждётся через
 //!   `asyncband::oneshot`, команды идут по `asyncband::mpsc` (unbounded, `send`
 //!   не ждёт), а выделенный поток воркера ждёт очередь через
 //!   `asyncband::blocking` — блокирующего `std::sync` в асинк-пути нет;
-//! * [`AsyncFile`] — [`Send`]: держать его можно в любом потоке, сам он
-//!   лишь дескриптор канала, а работа идёт в потоке воркера. [`Sync`] у
-//!   типа — свойство аллокатора: поле `alloc` лежит в держателе, поэтому
-//!   `AsyncFile<A>: Sync` выполняется лишь при `A: Sync`.
+//! * [`AsyncFile`] и [`AsyncDir`] — [`Send`]: держать их можно в любом
+//!   потоке, сами они лишь дескриптор канала, а работа идёт в потоке
+//!   воркера. [`Sync`] у них — свойство аллокатора (см. ниже).
 //!
 //! API позиционный, как в `compio::fs`: методы `*_at` задают смещение
 //! явно и позицию не трогают. Позиция (курсор) при этом есть — она живёт в
@@ -26,29 +28,31 @@
 //! [`seek_to`](AsyncFile::seek_to) и [`position`](AsyncFile::position),
 //! как у [`FileSession`].
 //!
-//! RAII-контракт тот же, что у [`FileSession`]:
+//! RAII-контракт тот же, что у [`FileSession`] и [`DirSession`]:
 //!
-//! * [`AsyncFile::close`] — явное закрытие, его можно вызывать у клона;
+//! * [`AsyncFile::close`] / [`AsyncDir::close`] — явное закрытие, его можно
+//!   вызывать у клона;
 //! * [`Drop`] последнего держателя отрывает канал — воркер закрывает
 //!   сессию сам, поэтому двойного закрытия не бывает;
 //! * после закрытия любая операция возвращает [`PushErr::Closed`] вместо
 //!   работы с чужим дескриптором.
 //!
 //! Тип параметризован аллокатором Rust 1.100 ([`std::alloc::Allocator`]),
-//! по умолчанию [`Global`]: [`open_in`](AsyncFile::open_in) и
-//! [`create_in`](AsyncFile::create_in) открывают файл с аллокатором `A`.
-//! Аллокатор сквозной — им выделяются задачи воркера (боксы команд) и
-//! буферы обычных методов ([`read_at`](AsyncFile::read_at),
-//! [`read_cursor`](AsyncFile::read_cursor),
-//! [`write_at`](AsyncFile::write_at),
-//! [`write_cursor`](AsyncFile::write_cursor)).
+//! по умолчанию [`Global`]: [`open_in`](AsyncFile::open_in),
+//! [`create_in`](AsyncFile::create_in) и [`AsyncDir::open_in`] открывают
+//! объект с аллокатором `A`. Аллокатор сквозной — им выделяются задачи
+//! воркера (боксы команд) и буферы обычных методов
+//! ([`read_at`](AsyncFile::read_at), [`read_cursor`](AsyncFile::read_cursor),
+//! [`write_at`](AsyncFile::write_at), [`write_cursor`](AsyncFile::write_cursor),
+//! [`list`](AsyncDir::list)).
 //!
 //! У буферных операций есть варианты `_in` со своим аллокатором буфера
 //! (может отличаться от аллокатора файла): [`read_at_in`](AsyncFile::read_at_in),
 //! [`write_at_in`](AsyncFile::write_at_in),
 //! [`read_cursor_in`](AsyncFile::read_cursor_in),
-//! [`write_cursor_in`](AsyncFile::write_cursor_in). Аллокатор переезжает в
-//! поток воркера, поэтому он должен быть [`Send`].
+//! [`write_cursor_in`](AsyncFile::write_cursor_in) и
+//! [`AsyncDir::list_in`]. Аллокатор переезжает в поток воркера, поэтому он
+//! должен быть [`Send`].
 //!
 //! # Пример
 //! ```
@@ -65,13 +69,34 @@
 //! block_on(file.close()).expect("закрыть файл");
 //! # let _ = std::fs::remove_file(&path);
 //! ```
+//!
+//! Директория устроена так же:
+//!
+//! ```
+//! use fsdriver::{AsyncDir, block_on};
+//!
+//! # let dir = std::env::temp_dir().join("fsdriver_fs_dir_example_zxc");
+//! # let _ = std::fs::create_dir_all(&dir);
+//! let d = block_on(AsyncDir::open(&dir)).expect("открыть директорию");
+//! block_on(d.create_dir("child")).expect("создать поддиректорию");
+//! let entries = block_on(d.list()).expect("прочитать содержимое");
+//! assert!(
+//!     entries.iter().any(|e| e.name == "child"),
+//!     "поддиректория child должна быть в списке"
+//! );
+//! block_on(d.remove_dir("child")).expect("удалить поддиректорию");
+//! block_on(d.close()).expect("закрыть директорию");
+//! # let _ = std::fs::remove_dir(&dir);
+//! ```
 
 use std::alloc::{Allocator, Global};
+use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io::SeekFrom;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use triomphe::Arc;
 
@@ -79,8 +104,9 @@ use asyncband::blocking::FutureExt;
 use asyncband::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use asyncband::oneshot;
 
+use super::dir::{DirEntry, DirSession};
 use super::file::{FileSession, OpenMode};
-use super::io::PushErr;
+use super::io::{IoDriver, IoDriverConfig, PushErr};
 
 /// Открытый файл асинхронного слоя: поток-воркер с [`FileSession`] и
 /// канал команд к нему.
@@ -108,7 +134,7 @@ use super::io::PushErr;
 /// (переезжает в поток воркера) и `'static`; [`Sync`] не требуется.
 #[derive(Clone)]
 pub struct AsyncFile<A: Allocator = Global> {
-    inner: Arc<Inner<A>>,
+    inner: Arc<Inner<FileSession, A>>,
     /// Аллокатор файла: им боксуются задачи воркера (и буферы обычных
     /// методов — через [`AsyncFile::read_at`] и т.п.).
     ///
@@ -183,10 +209,17 @@ where
     ) -> impl Future<Output = Result<AsyncFile<A>, PushErr>> + Send + 'static {
         let path = path.as_ref().to_path_buf();
         async move {
-            let (reply, answer) = oneshot::channel::<Result<AsyncFile<A>, PushErr>>();
+            let (reply, answer) = oneshot::channel::<Opened<FileSession, A>>();
             let spawned = std::thread::Builder::new()
                 .name("fsdriver-async-file".to_owned())
-                .spawn(move || run_open(path, mode, alloc, reply));
+                .spawn(move || {
+                    run_open(
+                        path,
+                        move |path: &Path| FileSession::open(path, mode),
+                        alloc,
+                        reply,
+                    )
+                });
             if let Err(err) = spawned {
                 // поток не запустился: отправитель уже уничтожен вместе с
                 // замыканием, отвечаем сами
@@ -195,7 +228,11 @@ where
             // паника воркера до ответа закрывает отправителя — придёт
             // RecvError вместо ответа, ждать вечно не придётся
             match answer.await {
-                Ok(result) => result,
+                // воркер возвращает части держателя, держатель собирает
+                // будущее здесь: аллокатор ездит туда-обратно через
+                // run_open, чтобы тот не зависел от типа AsyncFile
+                Ok(Ok((inner, alloc))) => Ok(AsyncFile { inner, alloc }),
+                Ok(Err(err)) => Err(err),
                 Err(_) => Err(PushErr::Closed),
             }
         }
@@ -420,33 +457,281 @@ where
     }
 }
 
-/// Общее состояние файла: канал воркеру, путь и флаг открытости.
+/// Открытая директория асинхронного слоя — по образцу [`AsyncFile`]:
+/// поток-воркер с [`DirSession`] и канал команд к нему.
 ///
-/// Клонов [`AsyncFile`] сколько угодно — они делят один [`Arc`].
+/// * [`open`](Self::open) / [`open_in`](Self::open_in) запускают поток
+///   воркера; сессия живёт только в нём и поток не покидает;
+/// * операции возвращают [`Future`], который ждёт ответа воркера — ждите
+///   его через [`block_on`](crate::block_on);
+/// * [`close`](Self::close) закрывает директорию явно; без неё файл
+///   (директория) закроется, когда последний держатель [`AsyncDir`] будет
+///   отброшен: воркер увидит разрыв канала и закроет сессию;
+/// * после закрытия любая операция возвращает [`PushErr::Closed`].
+///
+/// Тип клонируется: клон — это второй дескриптор того же открытого файла
+/// (закрытие одного не мешает остальным — они получают [`PushErr::Closed`]).
+///
+/// Тип является [`Send`]: им можно пользоваться из любого потока, сама
+/// сессия поток не покидает. [`Sync`] для него — свойство аллокатора:
+/// `AsyncDir<A>: Sync` выполняется только при `A: Sync` (см.
+/// [`AsyncFile`]).
+///
+/// Вложенные объекты задаются именем — ровно одним обычным компонентом
+/// пути (см. [`DirSession::create_dir`]): абсолютные пути, `..` и
+/// разделители отклоняются с [`PushErr::BadName`].
+///
+/// Параметр `A` — аллокатор директории ([`std::alloc::Allocator`], по
+/// умолчанию [`Global`]): им боксуются задачи воркера и собирается вектор
+/// [`list`](Self::list). Должен быть [`Clone`] (нужен каждому клона),
+/// [`Send`] (переезжает в поток воркера) и `'static`; [`Sync`] не требуется.
+#[derive(Clone)]
+pub struct AsyncDir<A: Allocator = Global> {
+    inner: Arc<Inner<DirSession, A>>,
+    /// Аллокатор директории: им боксуются задачи воркера и вектор
+    /// [`list`](Self::list) — см. поле [`AsyncFile::alloc`].
+    alloc: A,
+}
+
+impl<A: Allocator> fmt::Debug for AsyncDir<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncDir")
+            .field("path", &self.inner.path)
+            // поле, а не is_open(): тот метод требует более широких границ
+            .field("open", &self.inner.open.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Общий [`IoDriver`] всех [`AsyncDir`].
+///
+/// [`DirSession`] устроена с драйвером — ради его пула для `spawn_*`-
+/// операций. Слой `AsyncDir` их не показывает (все операции идут в потоке
+/// воркера), поэтому пула фактически не используется: создаётся один раз
+/// на процесс, минимальный — одним потоком.
+fn shared_driver() -> &'static IoDriver {
+    static DRIVER: OnceLock<IoDriver> = OnceLock::new();
+    DRIVER.get_or_init(|| {
+        IoDriver::with_config(IoDriverConfig {
+            num_threads: Some(1),
+            thread_per_core: false,
+            shards: 1,
+            ..IoDriverConfig::default()
+        })
+    })
+}
+
+/// Открытие директории с аллокатором [`Global`]: [`open`](Self::open).
+/// Свой аллокатор — у [`open_in`](AsyncDir::open_in).
+impl AsyncDir<Global> {
+    /// Открыть директорию `path`.
+    ///
+    /// Возвращает [`Future`]: поток воркера запускается в момент первого
+    /// опроса, а директория считается открытой, когда будущее разрешится
+    /// в `Ok`.
+    ///
+    /// # Errors
+    /// [`PushErr::Open`], если пути нет, он ведёт не к директории или
+    /// дескриптор открыть не удалось, [`PushErr::Driver`] — если не удалось
+    /// запустить поток воркера.
+    pub fn open(
+        path: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<AsyncDir<Global>, PushErr>> + Send + 'static {
+        Self::open_in(Global, path)
+    }
+}
+
+impl<A> AsyncDir<A>
+where
+    A: Allocator + Clone + Send + 'static,
+{
+    /// Открыть директорию `path` с аллокатором `alloc` (Rust 1.100
+    /// [`Allocator`]).
+    ///
+    /// Аллокатор сквозной: им выделяются задачи воркера (боксы команд) и
+    /// вектор [`list`](Self::list); вариант [`list_in`](Self::list_in)
+    /// может передать и другой аллокатор.
+    ///
+    /// Возвращает [`Future`]: поток воркера запускается в момент первого
+    /// опроса, а директория считается открытой, когда будущее разрешится
+    /// в `Ok`.
+    ///
+    /// # Errors
+    /// Те же, что и у [`open`](Self::open).
+    pub fn open_in(
+        alloc: A,
+        path: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<AsyncDir<A>, PushErr>> + Send + 'static {
+        let path = path.as_ref().to_path_buf();
+        async move {
+            let (reply, answer) = oneshot::channel::<Opened<DirSession, A>>();
+            let spawned = std::thread::Builder::new()
+                .name("fsdriver-async-dir".to_owned())
+                .spawn(move || {
+                    run_open(
+                        path,
+                        move |path: &Path| shared_driver().open_dir(path),
+                        alloc,
+                        reply,
+                    )
+                });
+            if let Err(err) = spawned {
+                // поток не запустился: отправитель уже уничтожен вместе с
+                // замыканием, отвечаем сами
+                return Err(PushErr::Driver(err));
+            }
+            // паника воркера до ответа закрывает отправителя — придёт
+            // RecvError вместо ответа, ждать вечно не придётся
+            match answer.await {
+                Ok(Ok((inner, alloc))) => Ok(AsyncDir { inner, alloc }),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(PushErr::Closed),
+            }
+        }
+    }
+
+    /// Путь директории, запомненный при открытии.
+    pub fn path(&self) -> &Path {
+        self.inner.path.as_path()
+    }
+
+    /// Открыта ли директория прямо сейчас: `false` после завершения
+    /// [`close`](Self::close) или закрытия воркером.
+    pub fn is_open(&self) -> bool {
+        self.inner.open.load(Ordering::Acquire)
+    }
+
+    /// Прочитать содержимое директории, отсортированное по имени.
+    ///
+    /// Вектор [`DirEntry`] собирается аллокатором директории (см.
+    /// [`open_in`](Self::open_in)).
+    ///
+    /// # Errors
+    /// [`PushErr::List`] если директорию прочитать не удалось,
+    /// [`PushErr::Closed`] — если директория закрыта, [`PushErr::Driver`]
+    /// — при ошибке драйвера.
+    pub fn list(&self) -> impl Future<Output = Result<Vec<DirEntry, A>, PushErr>> + Send + 'static {
+        self.list_in(self.alloc.clone())
+    }
+
+    /// Вариант [`list`](Self::list) со своим аллокатором `alloc`
+    /// (Rust 1.100 [`Allocator`], должен быть [`Send`]: переезжает в поток
+    /// воркера).
+    ///
+    /// Память под результат выделяется именно `alloc` — он может отличаться
+    /// от аллокатора директории.
+    ///
+    /// # Errors
+    /// Те же, что и у [`list`](Self::list).
+    pub fn list_in<B: Allocator + Send + 'static>(
+        &self,
+        alloc: B,
+    ) -> impl Future<Output = Result<Vec<DirEntry, B>, PushErr>> + Send + 'static {
+        dispatch_op(
+            Arc::clone(&self.inner),
+            self.alloc.clone(),
+            move |session: &mut DirSession| session.list_in(alloc),
+        )
+    }
+
+    /// Создать вложенную директорию с именем `name`.
+    ///
+    /// # Errors
+    /// [`PushErr::BadName`] если `name` не является одним обычным компонентом
+    /// пути, [`PushErr::Create`] — если создать не удалось,
+    /// [`PushErr::Closed`] — если директория закрыта, [`PushErr::Driver`]
+    /// — при ошибке драйвера.
+    pub fn create_dir(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> impl Future<Output = Result<(), PushErr>> + Send + 'static {
+        let name = name.as_ref().to_os_string();
+        dispatch_op(
+            Arc::clone(&self.inner),
+            self.alloc.clone(),
+            move |session: &mut DirSession| session.create_dir(&name),
+        )
+    }
+
+    /// Удалить вложенную директорию `name` (она должна быть пустой).
+    ///
+    /// # Errors
+    /// [`PushErr::BadName`] если `name` не является одним обычным компонентом
+    /// пути, [`PushErr::Remove`] — если удалить не удалось (в том числе
+    /// директория не пуста), [`PushErr::Closed`] — если директория закрыта,
+    /// [`PushErr::Driver`] — при ошибке драйвера.
+    pub fn remove_dir(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> impl Future<Output = Result<(), PushErr>> + Send + 'static {
+        let name = name.as_ref().to_os_string();
+        dispatch_op(
+            Arc::clone(&self.inner),
+            self.alloc.clone(),
+            move |session: &mut DirSession| session.remove_dir(&name),
+        )
+    }
+
+    /// Закрыть директорию явно.
+    ///
+    /// Функцию можно вызывать повторно на клоне: повторное закрытие (и любая
+    /// операция после закрытия) возвращает [`PushErr::Closed`], а дескриптор
+    /// при этом не закрывается второй раз. Если `close()` не вызывать,
+    /// директория закроется, когда последний держатель [`AsyncDir`] будет
+    /// отброшен.
+    ///
+    /// # Errors
+    /// [`PushErr::Closed`], если директория уже закрыта, [`PushErr::Driver`]
+    /// — если драйвер упал во время операции.
+    pub fn close(self) -> impl Future<Output = Result<(), PushErr>> + Send + 'static {
+        let open = Arc::clone(&self.inner.open);
+        // `self` разбирается: задача (и её аллокатор) уходят в будущее
+        let inner = self.inner;
+        dispatch_op(inner, self.alloc, move |session: &mut DirSession| {
+            let result = session.close();
+            // флаг гасим в той же задаче, что и закрывает директорию
+            open.store(false, Ordering::SeqCst);
+            result
+        })
+    }
+}
+
+/// Общее состояние сессии воркера: канал команд, путь и флаг открытости.
+///
+/// Параметр `S` — сессия, которая живёт в потоке воркера ([`FileSession`]
+/// у [`AsyncFile`], [`DirSession`] у [`AsyncDir`]), `A` — аллокатор задач.
+/// Клонов держателя сколько угодно — они делят один [`Arc`].
 /// Аллокатор здесь намеренно не лежит: `Arc<T>: Send` требует
 /// `T: Sync`, а это вынуждало бы требовать `A: Sync` у каждого
 /// [`AsyncFile::open_in`] — см. поле [`AsyncFile::alloc`].
-struct Inner<A: Allocator> {
-    tx: UnboundedSender<SessionWork<A>>,
+struct Inner<S, A: Allocator> {
+    tx: UnboundedSender<SessionWork<S, A>>,
     path: PathBuf,
     open: Arc<AtomicBool>,
 }
 
-impl<A: Allocator> Inner<A> {
+impl<S, A: Allocator> Inner<S, A> {
     /// Отправить задачу воркеру.
     ///
     /// Если воркер уже умер, задача отбрасывается: отправленный в неё
     /// `oneshot`-отправитель закроется вместе с ней, и ожидающий получит
     /// [`PushErr::Closed`] — зависшего ожидания не бывает.
-    fn dispatch(&self, work: SessionWork<A>) {
+    fn dispatch(&self, work: SessionWork<S, A>) {
         drop(self.tx.send(work));
     }
 }
 
-/// Работа задачи: мутабельный доступ к сессии воркера; вызывается с `None`,
-/// если файл уже закрыт. Бокс выделяется аллокатором файла — поэтому
-/// [`AsyncFile`] несёт параметр `A`.
-type SessionWork<A> = Box<dyn FnOnce(&mut Option<FileSession>) + Send, A>;
+/// Работа задачи: мутабельный доступ к сессии воркера (`FileSession` или
+/// `DirSession`); вызывается с `None`, если файл уже закрыт. Бокс
+/// выделяется аллокатором сессии — поэтому [`AsyncFile`] и [`AsyncDir`]
+/// несут параметр `A`.
+type SessionWork<S, A> = Box<dyn FnOnce(&mut Option<S>) + Send, A>;
+
+/// Части держателя, которые воркер возвращает при открытии: «внутри»
+/// (канал, путь, флаг открытости) и аллокатор. Держатель
+/// ([`AsyncFile`]/[`AsyncDir`]) собирает себя сам после ответа — так
+/// [`run_open`] не зависит от типа держателя.
+type Opened<S, A> = Result<(Arc<Inner<S, A>>, A), PushErr>;
 
 /// Скопировать данные в вектор, выданный аллокатором `alloc`.
 ///
@@ -463,22 +748,22 @@ fn as_owned_buf<A: Allocator + Clone>(data: impl AsRef<[u8]>, alloc: &A) -> Vec<
 /// Положить задачу в канал воркера и дождаться ответа через
 /// [`oneshot`]-канал `asyncband`.
 ///
-/// Задача боксуется аллокатором файла (`alloc` — поле [`AsyncFile`],
-/// передаётся сюда явно, потому что [`Inner`] его не хранит).
+/// Задача боксуется аллокатором держателя (`alloc` — поле [`AsyncFile`] /
+/// [`AsyncDir`], передаётся сюда явно, потому что [`Inner`] его не хранит).
 ///
 /// Вызывается из [`Future`], поэтому задача уходит воркеру только в момент
 /// первого опроса — так же, как тело `async fn` в `compio::fs`. Блокирующей
 /// синхронизации здесь нет: ожидающий лишь ждёт `oneshot`, а воркер кладёт
 /// ответ синхронным `send`.
-async fn dispatch_op<A, T, F>(inner: Arc<Inner<A>>, alloc: A, work: F) -> Result<T, PushErr>
+async fn dispatch_op<S, A, T, F>(inner: Arc<Inner<S, A>>, alloc: A, work: F) -> Result<T, PushErr>
 where
     A: Allocator + Send + 'static,
     T: Send + 'static,
-    F: FnOnce(&mut FileSession) -> Result<T, PushErr> + Send + 'static,
+    F: FnOnce(&mut S) -> Result<T, PushErr> + Send + 'static,
 {
     let (reply, answer) = oneshot::channel::<Result<T, PushErr>>();
-    let task: SessionWork<A> = Box::new_in(
-        move |session: &mut Option<FileSession>| {
+    let task: SessionWork<S, A> = Box::new_in(
+        move |session: &mut Option<S>| {
             let answer = match session.as_mut() {
                 Some(session) => work(session),
                 None => Err(PushErr::Closed),
@@ -496,21 +781,24 @@ where
     }
 }
 
-/// Тело потока воркера: открыть файл, отвечать на задачи, закрыть файл.
+/// Тело потока воркера: открыть сессию, отвечать на задачи, закрыть её.
 ///
-/// Ответ уходит через [`oneshot`]-канал `asyncband`: если воркер не доживёт
+/// `open_session` открывает сессию в потоке воркера ([`FileSession::open`]
+/// у файлов, [`IoDriver::open_dir`] у директорий); в ответ уходит не сама
+/// сессия (она поток не покидает), а разобранный держатель — `(inner, alloc)`.
+/// Ответ идёт через [`oneshot`]-канал `asyncband`: если воркер не доживёт
 /// до ответа (например, упадёт при открытии), отправитель закроется при
 /// раскрутке стека — ожидающий получит ошибку, а не вечное ожидание.
-fn run_open<A>(
+fn run_open<S, A>(
     path: PathBuf,
-    mode: OpenMode,
+    open_session: impl FnOnce(&Path) -> Result<S, PushErr>,
     alloc: A,
-    reply: oneshot::Sender<Result<AsyncFile<A>, PushErr>>,
+    reply: oneshot::Sender<Opened<S, A>>,
 ) where
     A: Allocator + Send + 'static,
 {
     let open = Arc::new(AtomicBool::new(true));
-    let session = match FileSession::open(&path, mode) {
+    let session = match open_session(&path) {
         Ok(session) => session,
         Err(err) => {
             drop(reply.send(Err(err)));
@@ -523,26 +811,23 @@ fn run_open<A>(
         path,
         open: Arc::clone(&open),
     });
-    drop(reply.send(Ok(AsyncFile {
-        inner: Arc::clone(&inner),
-        alloc,
-    })));
+    drop(reply.send(Ok((Arc::clone(&inner), alloc))));
     // отпускаем свою ссылку: воркер должен жить ровно столько, сколько
-    // живут держатели AsyncFile, иначе канал не разорвётся никогда
+    // живут держатели AsyncFile/AsyncDir, иначе канал не разорвётся никогда
     drop(inner);
     run_worker(rx, session, open);
 }
 
-/// Цикл воркера: разбор задач, пока последний владелец не отпустит файл.
+/// Цикл воркера: разбор задач, пока последний владелец не отпустит сессию.
 ///
 /// Воркер — выделенный поток, поэтому ждёт очередь через
 /// [`FutureExt::block_on`] из `asyncband::blocking` — это ровно тот случай,
 /// для которого модуль создан (синхронный код, а не экзекьютор). Паника в
 /// задаче не роняет воркера: её `oneshot`-отправитель закрывается при
 /// раскрутке стека, ожидающий получает ошибку, сессия остаётся рабочей.
-fn run_worker<A: Allocator>(
-    mut rx: UnboundedReceiver<SessionWork<A>>,
-    session: FileSession,
+fn run_worker<S, A: Allocator>(
+    mut rx: UnboundedReceiver<SessionWork<S, A>>,
+    session: S,
     open: Arc<AtomicBool>,
 ) {
     /// Гасит флаг открытости при любом выходе из потока, включая панику.
@@ -559,13 +844,13 @@ fn run_worker<A: Allocator>(
         drop(catch_unwind(AssertUnwindSafe(|| work(&mut session))));
     }
     // очередь пуста и все отправители ушли: последний владелец отпустил
-    // файл — сессия закроется при выходе из потока (RAII [`FileSession`])
+    // сессию — она закроется при выходе из потока (RAII сессии)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::io::block_on;
-    use super::super::testing::{BumpAlloc, CountingAlloc, cleanup_file, test_path};
+    use super::super::testing::{BumpAlloc, CountingAlloc, cleanup_dir, cleanup_file, test_path};
     use super::*;
 
     #[cfg(windows)]
@@ -933,5 +1218,133 @@ mod tests {
 
         block_on(file.close()).expect("close должен закрыть файл");
         cleanup_file(&path);
+    }
+
+    /// Директория живёт в своём потоке-воркере: листинг, создание и
+    /// удаление вложенной директории, [`Send`] + [`Sync`] держателя и
+    /// [`PushErr::Closed`] после `close()`.
+    #[test]
+    fn async_dir_open_list_create_remove_roundtrip() {
+        let root = test_path("fs", "dir");
+        cleanup_dir(&root);
+        let missing = test_path("fs", "dir_missing");
+
+        // открытие несуществующей директории — ошибка, а не паника
+        let err = block_on(AsyncDir::open(&missing))
+            .expect_err("открытие несуществующей директории должно падать");
+        assert!(
+            matches!(err, PushErr::Open(_)),
+            "ожидалась ошибка открытия, получено {err:?}"
+        );
+
+        std::fs::create_dir(&root).expect("подготовить тестовую директорию");
+        std::fs::write(root.join("file.txt"), b"x").expect("создать файл-заполнитель");
+
+        assert_send_sync::<AsyncDir>();
+        let dir = block_on(AsyncDir::open(&root)).expect("open должен открыть директорию");
+        assert_eq!(dir.path(), root.as_path(), "path запоминает путь открытия");
+        assert!(
+            dir.is_open(),
+            "свежеоткрытая директория должна быть открытой"
+        );
+
+        let entries = block_on(dir.list()).expect("list должен прочитать содержимое");
+        assert!(
+            entries.iter().any(|e| e.name == "file.txt"),
+            "файл file.txt должен быть в списке"
+        );
+
+        block_on(dir.create_dir("child")).expect("create_dir должен создать поддиректорию");
+        let entries = block_on(dir.list()).expect("list после create_dir");
+        assert!(
+            entries.iter().any(|e| e.is_dir && e.name == "child"),
+            "child должна быть в списке и помечена директорией"
+        );
+
+        // вложенные объекты — только одно обычное имя компонента пути
+        let err = block_on(dir.create_dir("..")).expect_err("create_dir(..) должен падать");
+        assert!(
+            matches!(err, PushErr::BadName(_)),
+            "ожидалась ошибка BadName, получено {err:?}"
+        );
+
+        block_on(dir.remove_dir("child")).expect("remove_dir должен удалить пустую поддиректорию");
+        let second = dir.clone();
+        block_on(dir.close()).expect("close должен закрыть директорию");
+        assert!(
+            !second.is_open(),
+            "флаг открытости общий: после close оба видят закрытие"
+        );
+
+        let err = block_on(second.list()).expect_err("list после close должен падать");
+        assert!(
+            matches!(err, PushErr::Closed),
+            "ожидалась ошибка Closed, получено {err:?}"
+        );
+
+        cleanup_dir(&root);
+    }
+
+    /// Аллокатор директории сквозной ([`AsyncDir::open_in`]): им боксуются
+    /// задачи воркера и собирается вектор [`list`]; бамповая арена
+    /// (не `Sync`) работает вместе с глобальным аллокатором.
+    #[test]
+    fn async_dir_open_in_allocator_is_end_to_end() {
+        use std::alloc::Global;
+
+        let root = test_path("fs", "dir_alloc");
+        cleanup_dir(&root);
+        std::fs::create_dir(&root).expect("подготовить тестовую директорию");
+        std::fs::write(root.join("a.txt"), b"a").expect("создать файл-заполнитель");
+        let bump = BumpAlloc::new();
+
+        // `!Sync`-арена проходит границы open_in: нужен только Send
+        let dir = block_on(AsyncDir::open_in(bump.clone(), &root))
+            .expect("open_in с бамповым аллокатором должен открыть директорию");
+        assert_send_future(dir.list());
+
+        // листинг вектором, собранным аллокатором директории (бамп)
+        let entries = block_on(dir.list()).expect("list должен прочитать содержимое");
+        assert!(
+            !entries.as_slice().is_empty(),
+            "в директории должен быть хотя бы файл a.txt"
+        );
+        assert!(
+            bump.bytes() > 0,
+            "бамп-аллокатор директории должен был выделять память задач и вектора"
+        );
+
+        // чтение вектором глобального аллокатора при бамповом аллокаторе
+        let via_global = block_on(dir.list_in(Global)).expect("list_in(Global) должен прочитать");
+        assert!(
+            via_global.iter().any(|e| e.name == "a.txt"),
+            "глобальный буфер видит содержимое директории"
+        );
+
+        block_on(dir.close()).expect("close должен закрыть директорию");
+        cleanup_dir(&root);
+    }
+
+    /// RAII: отброшенный [`AsyncDir`] отрывает канал — воркер закрывает
+    /// сессию, и директория освобождается без явного `close()`.
+    #[cfg(windows)]
+    #[test]
+    fn async_dir_drop_releases_directory() {
+        let root = test_path("fs", "dir_drop");
+        cleanup_dir(&root);
+        std::fs::create_dir(&root).expect("подготовить тестовую директорию");
+
+        let dir = block_on(AsyncDir::open(&root)).expect("open должен открыть директорию");
+        assert!(
+            !try_open_exclusive(&root, true),
+            "директория должна быть занятой живым AsyncDir"
+        );
+        drop(dir);
+        assert!(
+            wait_until_free(&root, true),
+            "после Drop директория должна быть полностью свободна"
+        );
+
+        cleanup_dir(&root);
     }
 }
